@@ -19,8 +19,8 @@ struct SpatialHash {
 
 #[derive(Resource, Default)]
 pub struct AgentAssets {
-    mesh: Handle<Mesh>,
-    normal: Handle<ColorMaterial>,
+    pub mesh: Handle<Mesh>,
+    pub normal: Handle<ColorMaterial>,
     pub banked: Handle<ColorMaterial>,
 }
 
@@ -32,11 +32,11 @@ impl SpatialHash {
 
 #[derive(Component)]
 pub struct Flee {
-    flee_radius: f32,
+    pub flee_radius: f32,
 }
 
 #[derive(Component)]
-struct Wander {
+pub struct Wander {
     angle: f32,
 }
 
@@ -61,7 +61,7 @@ impl Plugin for AgentPlugin {
             cells: HashMap::default(),
         });
         app.insert_resource(AgentAssets::default());
-        app.add_systems(OnEnter(GameState::Playing), spawn_agents);
+        app.add_systems(OnEnter(GameState::Playing), setup_agent_assets);
         app.add_systems(
             Update,
             (
@@ -73,37 +73,14 @@ impl Plugin for AgentPlugin {
     }
 }
 
-fn spawn_agents(
-    mut commands: Commands,
+fn setup_agent_assets(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut agent_assets: ResMut<AgentAssets>,
 ) {
-    let mesh = meshes.add(RegularPolygon::new(5.0, 3));
-    let material = materials.add(Color::srgb(0.9, 0.4, 0.4));
-    let banked_material = materials.add(Color::srgb(0.3, 0.8, 0.4));
-
-    agent_assets.mesh = mesh;
-    agent_assets.normal = material;
-    agent_assets.banked = banked_material;
-
-    const COUNT: usize = 3000;
-    const SPREAD: f32 = 500.0; // half-width of the spawn box, in world units
-
-    let mut rng = rand::rng();
-    for _ in 0..COUNT {
-        let x = rng.random_range(-SPREAD..SPREAD);
-        let y = rng.random_range(-SPREAD..SPREAD);
-        commands.spawn((
-            Agent,
-            Mesh2d(agent_assets.mesh.clone()), // clone the HANDLE — all share one mesh
-            MeshMaterial2d(agent_assets.normal.clone()), // same, one material
-            Transform::from_translation(Vec3::new(x, y, 0.0)),
-            Velocity::default(),
-            Flee { flee_radius: 150.0 },
-            Wander::default(),
-        ));
-    }
+    agent_assets.mesh = meshes.add(RegularPolygon::new(5.0, 3));
+    agent_assets.normal = materials.add(Color::srgb(0.9, 0.4, 0.4));
+    agent_assets.banked = materials.add(Color::srgb(0.3, 0.8, 0.4));
 }
 
 //Spatial

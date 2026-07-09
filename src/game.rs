@@ -4,25 +4,68 @@ use crate::AppSet;
 
 pub struct GamePlugin;
 
+pub const MAX_ROUNDS: u32 = 12;
+
 #[derive(States, Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum GameState {
     #[default]
     MainMenu,
     Playing,
     GameOver,
+    Won,
+}
+
+#[derive(Resource)]
+pub struct Round {
+    pub current: u32,
+}
+
+impl Default for Round {
+    fn default() -> Self {
+        Self { current: 1 }
+    }
+}
+
+#[derive(Message)]
+pub struct StartRound {
+    pub round: u32,
+}
+
+#[derive(Message)]
+pub struct RoundCleared;
+
+#[derive(Resource)]
+pub struct RoundDifficulty {
+    pub agent_count: usize,
+    pub pen_capacity: f32,
+    pub duration_secs: f32,
+    pub spawn_duration_secs: f32,
+    pub spawn_burst_fraction: f32,
+}
+
+pub fn difficulty_for_round(round: u32) -> RoundDifficulty {
+    RoundDifficulty {
+        agent_count: 2500 + round as usize * 150,
+        pen_capacity: (700.0 - round as f32 * 25.0).max(400.0),
+        duration_secs: (65.0 - round as f32 * 2.0).max(40.0),
+        spawn_duration_secs: (25.0 - round as f32).max(12.0),
+        spawn_burst_fraction: (0.8 - round as f32 * 0.01).max(0.65),
+    }
 }
 
 impl Plugin for GamePlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(WorldBounds::default());
         app.insert_resource(Score::default());
-        app.insert_resource(RoundTimer(Timer::from_seconds(60.0, TimerMode::Once)));
+        app.insert_resource(Round::default());
+        app.insert_resource(RoundTimer::new(60.0));
 
         app.add_message::<AgentsBanked>();
+        app.add_message::<StartRound>();
+        app.add_message::<RoundCleared>();
 
         app.init_state::<GameState>();
 
-        app.add_systems(Startup, setup_hud);
         app.add_systems(Update, update_world_bounds.in_set(AppSet::Input));
         app.add_systems(
             Update,
@@ -30,12 +73,19 @@ impl Plugin for GamePlugin {
         );
         app.add_systems(
             Update,
-            (
-                tick_round,
-                score_bankings,
-                update_score_text,
-                update_timer_bar,
-            ),
+            restart_input.run_if(in_state(GameState::Won).or_else(in_state(GameState::GameOver))),
+        );
+        app.add_systems(
+            OnEnter(GameState::Playing),
+            |mut start: MessageWriter<StartRound>, round: Res<Round>| {
+                start.write(StartRound {
+                    round: round.current,
+                });
+            },
+        );
+        app.add_systems(
+            Update,
+            (tick_round, score_bankings, handle_round_cleared).run_if(in_state(GameState::Playing)),
         );
     }
 }
@@ -53,19 +103,42 @@ pub struct WorldBounds {
 }
 
 #[derive(Resource)]
-struct RoundTimer(Timer);
+pub struct RoundTimer(pub Timer);
+
+impl RoundTimer {
+    pub fn new(secs: f32) -> Self {
+        Self(Timer::from_seconds(secs, TimerMode::Once))
+    }
+
+    pub fn reset(&mut self, secs: f32) {
+        self.0 = Timer::from_seconds(secs, TimerMode::Once);
+    }
+}
 
 #[derive(Resource, Default)]
-struct Score(u32);
+pub struct Score(pub u32);
 
-#[derive(Component)]
-struct ScoreText;
-#[derive(Component)]
-struct TimerFill;
-
-fn start_game_input(keys: Res<ButtonInput<KeyCode>>, mut next_state: ResMut<NextState<GameState>>) {
+fn start_game_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut next_state: ResMut<NextState<GameState>>,
+    mut round: ResMut<Round>,
+    mut score: ResMut<Score>,
+    mut timer: ResMut<RoundTimer>,
+) {
     if keys.just_pressed(KeyCode::Space) {
+        *round = Round::default();
+        score.0 = 0;
+        timer.reset(difficulty_for_round(1).duration_secs);
         next_state.set(GameState::Playing);
+    }
+}
+
+fn restart_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut next_state: ResMut<NextState<GameState>>,
+) {
+    if keys.just_pressed(KeyCode::Space) {
+        next_state.set(GameState::MainMenu);
     }
 }
 
@@ -77,14 +150,12 @@ fn update_world_bounds(
     let (cam, cam_tf) = *camera;
     let w = window.width();
     let h = window.height();
-    // convert the two opposite viewport corners to world space
     let (Ok(top_left), Ok(bottom_right)) = (
         cam.viewport_to_world_2d(cam_tf, Vec2::new(0.0, 0.0)),
         cam.viewport_to_world_2d(cam_tf, Vec2::new(w, h)),
     ) else {
         return;
     };
-    // corners aren't guaranteed min/max ordered (y flips), so normalize:
     bounds.min = top_left.min(bottom_right);
     bounds.max = top_left.max(bottom_right);
 }
@@ -98,66 +169,36 @@ fn score_bankings(mut banked_events: MessageReader<AgentsBanked>, mut score: Res
 
 fn tick_round(
     time: Res<Time>,
-    mut round: ResMut<RoundTimer>,
+    mut timer: ResMut<RoundTimer>,
     mut next_state: ResMut<NextState<GameState>>,
 ) {
-    round.0.tick(time.delta());
+    timer.0.tick(time.delta());
 
-    if round.0.just_finished() {
+    if timer.0.just_finished() {
         next_state.set(GameState::GameOver);
-        info!("Round Ended");
     }
 }
 
-fn update_score_text(score: Res<Score>, mut text: Query<&mut Text, With<ScoreText>>) {
-    if score.is_changed() {
-        for mut t in &mut text {
-            *t = Text::new(format!("Score: {}", score.0));
-        }
+fn handle_round_cleared(
+    mut cleared: MessageReader<RoundCleared>,
+    mut round: ResMut<Round>,
+    mut timer: ResMut<RoundTimer>,
+    mut start_round: MessageWriter<StartRound>,
+    mut next_state: ResMut<NextState<GameState>>,
+) {
+    if cleared.read().next().is_none() {
+        return;
     }
-}
 
-fn update_timer_bar(round: Res<RoundTimer>, mut fill: Query<&mut Node, With<TimerFill>>) {
-    let remaining = round.0.fraction_remaining(); // 1.0 -> 0.0 over the round
-    for mut node in &mut fill {
-        node.width = Val::Percent(remaining * 100.0);
+    if round.current >= MAX_ROUNDS {
+        next_state.set(GameState::Won);
+        return;
     }
-}
 
-fn setup_hud(mut commands: Commands) {
-    commands
-        .spawn(Node {
-            width: Val::Percent(100.0), // full window width
-            height: Val::Px(40.0),
-            position_type: PositionType::Absolute, // pin to a screen edge
-            top: Val::Px(0.0),
-            flex_direction: FlexDirection::Column, // stack children vertically
-            align_items: AlignItems::Center,       // center them horizontally
-            ..default()
-        })
-        .with_children(|parent| {
-            // SCORE text
-            parent.spawn((
-                Text::new("Score: 0"),
-                ScoreText, // marker so a system can find & update it
-            ));
-            // TIMER bar: an outer track containing an inner fill
-            parent
-                .spawn(Node {
-                    width: Val::Percent(80.0),
-                    height: Val::Px(12.0),
-                    ..default()
-                })
-                .with_children(|track| {
-                    track.spawn((
-                        Node {
-                            width: Val::Percent(100.0), // starts full, shrinks over round
-                            height: Val::Percent(100.0),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgb(0.3, 0.8, 0.4)),
-                        TimerFill, // marker so a system can set its width
-                    ));
-                });
-        });
+    round.current += 1;
+    let diff = difficulty_for_round(round.current);
+    timer.reset(diff.duration_secs);
+    start_round.write(StartRound {
+        round: round.current,
+    });
 }
