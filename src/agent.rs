@@ -2,7 +2,7 @@ use bevy::{platform::collections::HashMap, prelude::*};
 use rand::RngExt;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use crate::{AppSet, cursor::CursorWorld, game::WorldBounds};
+use crate::{AppSet, cursor::CursorWorld, game::WorldBounds, pens::Banked};
 
 pub struct AgentPlugin;
 
@@ -61,7 +61,7 @@ impl Plugin for AgentPlugin {
             Update,
             (
                 (build_spatial_hash).in_set(AppSet::Spatial),
-                (flee, wall_bounce, separation, wander).in_set(AppSet::Steer),
+                (flee, wall_bounce, separation, cohesion, wander).in_set(AppSet::Steer),
                 (move_agents, face_travel_direction).in_set(AppSet::Integrate),
             ),
         );
@@ -82,7 +82,7 @@ fn spawn_agents(
     agent_assets.normal = material;
     agent_assets.banked = banked_material;
 
-    const COUNT: usize = 1000;
+    const COUNT: usize = 2000;
     const SPREAD: f32 = 500.0; // half-width of the spawn box, in world units
 
     let mut rng = rand::rng();
@@ -126,8 +126,8 @@ fn flee(
     };
 
     // Hardcoded for now — these become fields on Flee once it's not empty.
-    const FLEE_RADIUS: f32 = 250.0;
-    const FLEE_STRENGTH: f32 = 2000.0;
+    const FLEE_RADIUS: f32 = 100.0;
+    const FLEE_STRENGTH: f32 = 3000.0;
 
     for (transform, mut velocity) in &mut agents {
         let agent_pos = transform.translation.truncate(); // Vec3 -> Vec2, drops z
@@ -150,7 +150,7 @@ fn wall_bounce(
     mut agents: Query<(&Transform, &mut Velocity)>,
 ) {
     const MARGIN: f32 = 60.0; // force zone starts this far inside each edge
-    const K: f32 = 12.0; // spring strength
+    const K: f32 = 50.0; // spring strength
     const C: f32 = 3.0; // outward-velocity damping (anti-slingshot)
 
     for (transform, mut velocity) in &mut agents {
@@ -195,8 +195,8 @@ fn separation(
     time: Res<Time>,
     mut agents: Query<(Entity, &Transform, &mut Velocity), With<Agent>>,
 ) {
-    const RADIUS: f32 = 25.0; // start pushing when closer than this
-    const STRENGTH: f32 = 200.0;
+    const RADIUS: f32 = 9.0; // start pushing when closer than this
+    const STRENGTH: f32 = 150.0;
 
     for (entity, transform, mut velocity) in &mut agents {
         let pos = transform.translation.truncate();
@@ -227,28 +227,97 @@ fn separation(
     }
 }
 
-fn wander(mut agents: Query<(&mut Wander, &mut Velocity), With<Agent>>, time: Res<Time>) {
-    const TURN_SPEED: f32 = 3.0; // radians/sec the wander angle may drift — "sharpness"
-    const STRENGTH: f32 = 150.0; // how hard to push along wander dir — keep « FLEE_STRENGTH
+fn cohesion(
+    hash: Res<SpatialHash>,
+    time: Res<Time>,
+    mut agents: Query<(Entity, &Transform, &mut Velocity), (With<Agent>, Without<Banked>)>,
+) {
+    const RADIUS: f32 = 20.0; // look for neighbors within this range (bigger than separation!)
+    const STRENGTH: f32 = 28.0; // gentle — must be weaker than flee, comparable-ish to wander
 
+    for (entity, transform, mut velocity) in &mut agents {
+        let pos = transform.translation.truncate();
+        let center = hash.cell_of(pos);
+
+        let mut neighbor_sum = Vec2::ZERO;
+        let mut neighbor_count = 0;
+
+        // same 3x3 cell sweep as separation
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let cell = center + IVec2::new(dx, dy);
+                let Some(bucket) = hash.cells.get(&cell) else {
+                    continue;
+                };
+                for &(other, other_pos) in bucket {
+                    if other == entity {
+                        continue;
+                    }
+                    if pos.distance(other_pos) < RADIUS {
+                        neighbor_sum += other_pos; // accumulate neighbor POSITIONS
+                        neighbor_count += 1;
+                    }
+                }
+            }
+        }
+
+        // steer toward the average neighbor position (the local flock center)
+        if neighbor_count > 0 {
+            let average = neighbor_sum / neighbor_count as f32;
+            let toward_flock = (average - pos).normalize_or_zero();
+            velocity.0 += toward_flock * STRENGTH * time.delta_secs();
+        }
+    }
+}
+
+fn wander(
+    mut agents: Query<(&Transform, &mut Wander, &mut Velocity), With<Agent>>,
+    bounds: Res<WorldBounds>,
+    time: Res<Time>,
+) {
+    const TURN_SPEED: f32 = 7.0;
+    const STRENGTH: f32 = 22.0;
+    const EDGE_ZONE: f32 = 150.0; // how far from a wall the center-steering starts
+    const STEER_RATE: f32 = 4.0; // how strongly the angle bends toward center near edges
+
+    let center = (bounds.min + bounds.max) * 0.5;
     let mut rng = rand::rng();
-    for (mut wander, mut velocity) in &mut agents {
-        // drift the persistent angle by a small random amount, framerate-scaled
+
+    for (transform, mut wander, mut velocity) in &mut agents {
+        let pos = transform.translation.truncate();
+
+        // 1. usual random drift of the persistent angle
         wander.angle += rng.random_range(-1.0..1.0) * TURN_SPEED * time.delta_secs();
-        let dir = Vec2::from_angle(wander.angle); // angle -> unit vector
-        velocity.0 += dir * STRENGTH * time.delta_secs(); // sum into velocity, like every force
+
+        // 2. how close to ANY wall? 0 = safe interior, 1 = at the edge
+        let dist_to_edge = edge_proximity(pos, &bounds); // you write this — see below
+        let edge_factor = (1.0 - dist_to_edge / EDGE_ZONE).clamp(0.0, 1.0);
+
+        // 3. if near an edge, bend the wander angle toward center, scaled by closeness
+        if edge_factor > 0.0 {
+            let toward_center = (center - pos).to_angle();
+            wander.angle = rotate_toward(
+                wander.angle,
+                toward_center,
+                STEER_RATE * edge_factor * time.delta_secs(),
+            ); // you write this too
+        }
+
+        let dir = Vec2::from_angle(wander.angle);
+        velocity.0 += dir * STRENGTH * time.delta_secs();
     }
 }
 
 // Integrate
 fn move_agents(mut agents: Query<(&mut Transform, &mut Velocity)>, time: Res<Time>) {
-    const DAMPING: f32 = 0.90; // per-frame drag; lower = settles faster
+    const DAMPING_PER_SECOND: f32 = 0.2; // fraction RETAINED per second — tune
+    let factor = DAMPING_PER_SECOND.powf(time.delta_secs());
 
     for (mut transform, mut velocity) in &mut agents {
         // apply motion (delta-scaled, like your player movement)
         transform.translation += velocity.0.extend(0.0) * time.delta_secs();
         // bleed off speed so nothing runs away and idle agents drift to a stop
-        velocity.0 *= DAMPING;
+        velocity.0 *= factor;
     }
 }
 
@@ -261,4 +330,26 @@ fn face_travel_direction(mut agents: Query<(&mut Transform, &Velocity)>) {
             transform.rotation = Quat::from_rotation_z(angle - FRAC_PI_2);
         }
     }
+}
+
+//Helper functions
+
+/// Distance from `pos` to the nearest of the four arena walls.
+/// Large in the interior, approaches 0 at any edge.
+fn edge_proximity(pos: Vec2, bounds: &WorldBounds) -> f32 {
+    let left = pos.x - bounds.min.x;
+    let right = bounds.max.x - pos.x;
+    let bottom = pos.y - bounds.min.y;
+    let top = bounds.max.y - pos.y;
+    left.min(right).min(bottom).min(top)
+}
+
+/// Rotate `current` angle toward `target` angle by at most `max_step` radians,
+/// always taking the SHORT way around the circle.
+fn rotate_toward(current: f32, target: f32, max_step: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    // shortest signed angular difference, normalized into -PI..=PI
+    let diff = (target - current + PI).rem_euclid(TAU) - PI;
+    // step toward it, but never overshoot
+    current + diff.clamp(-max_step, max_step)
 }

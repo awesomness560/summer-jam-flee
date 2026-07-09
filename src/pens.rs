@@ -17,7 +17,7 @@ struct Pen {
 }
 
 #[derive(Component)]
-struct Banked {
+pub struct Banked {
     pen: Entity,
 }
 
@@ -39,7 +39,7 @@ fn temp_setup(mut commands: Commands) {
         Pen {
             radius: 120.0,
             progress: 0.0,
-            capacity: 400.0,
+            capacity: 200.0,
             locked: false,
         },
         BatchBank,

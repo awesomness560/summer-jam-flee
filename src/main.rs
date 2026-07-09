@@ -5,13 +5,13 @@ mod agent;
 mod cursor;
 mod game;
 mod pens;
+mod spawner;
 
 use agent::AgentPlugin;
 use cursor::CursorPlugin;
-
 use game::GamePlugin;
-
 use pens::PenPlugin;
+use spawner::SpawnerPlugin;
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AppSet {
@@ -41,6 +41,7 @@ fn main() {
             AgentPlugin,
             GamePlugin,
             PenPlugin,
+            SpawnerPlugin,
         ))
         .add_systems(Startup, (setup, setup_gizmo_thickness))
         .run();
