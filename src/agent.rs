@@ -2,7 +2,12 @@ use bevy::{platform::collections::HashMap, prelude::*};
 use rand::RngExt;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use crate::{AppSet, cursor::CursorWorld, game::WorldBounds, pens::Banked};
+use crate::{
+    AppSet,
+    cursor::CursorWorld,
+    game::{GameState, WorldBounds},
+    pens::Banked,
+};
 
 pub struct AgentPlugin;
 
@@ -56,7 +61,7 @@ impl Plugin for AgentPlugin {
             cells: HashMap::default(),
         });
         app.insert_resource(AgentAssets::default());
-        app.add_systems(Startup, spawn_agents);
+        app.add_systems(OnEnter(GameState::Playing), spawn_agents);
         app.add_systems(
             Update,
             (
@@ -82,7 +87,7 @@ fn spawn_agents(
     agent_assets.normal = material;
     agent_assets.banked = banked_material;
 
-    const COUNT: usize = 2000;
+    const COUNT: usize = 3000;
     const SPREAD: f32 = 500.0; // half-width of the spawn box, in world units
 
     let mut rng = rand::rng();

@@ -39,7 +39,7 @@ fn temp_setup(mut commands: Commands) {
         Pen {
             radius: 120.0,
             progress: 0.0,
-            capacity: 200.0,
+            capacity: 800.0,
             locked: false,
         },
         BatchBank,
@@ -121,7 +121,7 @@ fn orbit_banked(
     mut banked: Query<(&Transform, &mut Velocity, &Banked), Without<Pen>>,
 ) {
     const ORBIT_STRENGTH: f32 = 300.0;
-    const PULL_STRENGTH: f32 = 200.0; // keeps them near the ring, not drifting off
+    const PULL_STRENGTH: f32 = 400.0; // keeps them near the ring, not drifting off
 
     for (transform, mut velocity, banked) in &mut banked {
         let Ok(pen_transform) = pens.get(banked.pen) else {

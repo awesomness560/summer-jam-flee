@@ -6,12 +6,16 @@ mod cursor;
 mod game;
 mod pens;
 mod spawner;
+mod ui;
 
 use agent::AgentPlugin;
 use cursor::CursorPlugin;
 use game::GamePlugin;
 use pens::PenPlugin;
 use spawner::SpawnerPlugin;
+use ui::UiPlugin;
+
+use crate::game::GameState;
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AppSet {
@@ -33,7 +37,8 @@ fn main() {
                 AppSet::Integrate,
                 AppSet::Pens,
             )
-                .chain(),
+                .chain()
+                .run_if(in_state(GameState::Playing)),
         )
         .add_plugins((
             DefaultPlugins,
@@ -42,6 +47,7 @@ fn main() {
             GamePlugin,
             PenPlugin,
             SpawnerPlugin,
+            UiPlugin,
         ))
         .add_systems(Startup, (setup, setup_gizmo_thickness))
         .run();

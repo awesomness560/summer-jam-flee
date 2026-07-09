@@ -4,14 +4,30 @@ use crate::AppSet;
 
 pub struct GamePlugin;
 
+#[derive(States, Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum GameState {
+    #[default]
+    MainMenu,
+    Playing,
+    GameOver,
+}
+
 impl Plugin for GamePlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(WorldBounds::default());
         app.insert_resource(Score::default());
         app.insert_resource(RoundTimer(Timer::from_seconds(60.0, TimerMode::Once)));
+
         app.add_message::<AgentsBanked>();
+
+        app.init_state::<GameState>();
+
         app.add_systems(Startup, setup_hud);
         app.add_systems(Update, update_world_bounds.in_set(AppSet::Input));
+        app.add_systems(
+            Update,
+            start_game_input.run_if(in_state(GameState::MainMenu)),
+        );
         app.add_systems(
             Update,
             (
@@ -47,6 +63,12 @@ struct ScoreText;
 #[derive(Component)]
 struct TimerFill;
 
+fn start_game_input(keys: Res<ButtonInput<KeyCode>>, mut next_state: ResMut<NextState<GameState>>) {
+    if keys.just_pressed(KeyCode::Space) {
+        next_state.set(GameState::Playing);
+    }
+}
+
 fn update_world_bounds(
     window: Single<&Window>,
     camera: Single<(&Camera, &GlobalTransform), With<Camera2d>>,
@@ -74,10 +96,15 @@ fn score_bankings(mut banked_events: MessageReader<AgentsBanked>, mut score: Res
     }
 }
 
-fn tick_round(time: Res<Time>, mut round: ResMut<RoundTimer>) {
+fn tick_round(
+    time: Res<Time>,
+    mut round: ResMut<RoundTimer>,
+    mut next_state: ResMut<NextState<GameState>>,
+) {
     round.0.tick(time.delta());
 
     if round.0.just_finished() {
+        next_state.set(GameState::GameOver);
         info!("Round Ended");
     }
 }
