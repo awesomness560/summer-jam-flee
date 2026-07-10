@@ -13,90 +13,83 @@ use crate::{
 
 #[derive(Component, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AgentKind {
-    Default,
+    Basic,
     Skittish,
-    Sluggish,
-    Jittery,
+    Anchor,
 }
 
-pub const ALL_KINDS: [AgentKind; 4] = [
-    AgentKind::Default,
+pub const ALL_KINDS: [AgentKind; 3] = [
+    AgentKind::Basic,
     AgentKind::Skittish,
-    AgentKind::Sluggish,
-    AgentKind::Jittery,
+    AgentKind::Anchor,
 ];
+
+pub fn kind_for_round(round: u32, rng: &mut impl RngExt) -> AgentKind {
+    let roll = rng.random_range(0..100);
+    match round {
+        1..=2 => AgentKind::Basic,
+        3..=5 => match roll {
+            0..=55 => AgentKind::Basic,
+            56..=80 => AgentKind::Skittish,
+            _ => AgentKind::Anchor,
+        },
+        _ => match roll {
+            0..=35 => AgentKind::Basic,
+            36..=65 => AgentKind::Skittish,
+            _ => AgentKind::Anchor,
+        },
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct AgentStats {
     pub color: Color,
     pub flee_radius: f32,
-    pub flee_strength: f32,
+    pub cursor_weight: f32,
+    pub wall_weight: f32,
     pub max_speed: f32,
     pub wander_strength: f32,
+    pub damping: f32,
     pub score_multiplier: f32,
 }
+
+/// Baseline flee strength; per-type scaling comes from `cursor_weight`.
+const BASE_FLEE_STRENGTH: f32 = 3000.0;
 
 impl AgentKind {
     pub fn stats(self) -> AgentStats {
         match self {
-            AgentKind::Default => AgentStats {
+            AgentKind::Basic => AgentStats {
                 color: Color::srgb(0.9, 0.4, 0.4),
                 flee_radius: 100.0,
-                flee_strength: 3000.0,
+                cursor_weight: 1.0,
+                wall_weight: 1.0,
                 max_speed: 2000.0,
                 wander_strength: 22.0,
+                damping: 0.2,
                 score_multiplier: 1.0,
             },
             AgentKind::Skittish => AgentStats {
                 color: Color::srgb(1.0, 0.85, 0.2),
                 flee_radius: 140.0,
-                flee_strength: 4500.0,
+                cursor_weight: 1.5,
+                wall_weight: 1.0,
                 max_speed: 350.0,
                 wander_strength: 15.0,
+                damping: 0.2,
                 score_multiplier: 1.5,
             },
-            AgentKind::Sluggish => AgentStats {
-                color: Color::srgb(0.4, 0.5, 0.9),
-                flee_radius: 70.0,
-                flee_strength: 1500.0,
-                max_speed: 80.0,
-                wander_strength: 12.0,
-                score_multiplier: 0.8,
-            },
-            AgentKind::Jittery => AgentStats {
-                color: Color::srgb(0.85, 0.3, 0.9),
-                flee_radius: 90.0,
-                flee_strength: 2500.0,
-                max_speed: 180.0,
-                wander_strength: 45.0,
-                score_multiplier: 1.2,
+            AgentKind::Anchor => AgentStats {
+                color: Color::srgb(0.55, 0.58, 0.65),
+                flee_radius: 100.0,
+                cursor_weight: 0.35,
+                wall_weight: 1.0,
+                max_speed: 130.0,
+                wander_strength: 18.0,
+                damping: 0.78,
+                score_multiplier: 1.0,
             },
         }
-    }
-}
-
-pub fn kind_for_round(round: u32, rng: &mut impl RngExt) -> AgentKind {
-    let roll = rng.random_range(0..100);
-    match round {
-        1..=2 => AgentKind::Default,
-        3..=5 => {
-            if roll < 70 {
-                AgentKind::Default
-            } else {
-                AgentKind::Skittish
-            }
-        }
-        6..=8 => match roll {
-            0..=39 => AgentKind::Default,
-            40..=69 => AgentKind::Skittish,
-            _ => AgentKind::Sluggish,
-        },
-        _ => match roll {
-            0..=24 => AgentKind::Default,
-            25..=49 => AgentKind::Skittish,
-            50..=74 => AgentKind::Sluggish,
-            _ => AgentKind::Jittery,
-        },
     }
 }
 
@@ -130,8 +123,14 @@ impl SpatialHash {
 #[derive(Component)]
 pub struct Flee {
     pub radius: f32,
-    pub strength: f32,
+    pub cursor_weight: f32,
 }
+
+#[derive(Component)]
+pub struct WallWeight(pub f32);
+
+#[derive(Component)]
+pub struct Damping(pub f32);
 
 #[derive(Component)]
 pub struct Wander {
@@ -257,7 +256,8 @@ fn flee(
         if distance < flee.radius {
             let inner = flee.radius * CURSOR_PLATEAU_FRACTION;
             let scale = cursor_falloff(distance, flee.radius, inner);
-            let force = away.normalize_or_zero() * flee.strength * scale;
+            let strength = BASE_FLEE_STRENGTH * flee.cursor_weight;
+            let force = away.normalize_or_zero() * strength * scale;
             apply_force(&mut velocity.0, force, FLEE_MAX_ACCEL, dt);
         }
     }
@@ -266,7 +266,7 @@ fn flee(
 fn wall_bounce(
     world_bounds: Res<WorldBounds>,
     time: Res<Time>,
-    mut agents: Query<(&Transform, &mut Velocity), (With<Agent>, Without<Banked>)>,
+    mut agents: Query<(&Transform, &mut Velocity, &WallWeight), (With<Agent>, Without<Banked>)>,
 ) {
     const MARGIN: f32 = 60.0;
     const K: f32 = 50.0;
@@ -274,7 +274,7 @@ fn wall_bounce(
 
     let dt = time.delta_secs();
 
-    for (transform, mut velocity) in &mut agents {
+    for (transform, mut velocity, wall_weight) in &mut agents {
         let pos = transform.translation.truncate();
         let vel = velocity.0;
         let mut force = Vec2::ZERO;
@@ -303,6 +303,7 @@ fn wall_bounce(
             force.y -= C * vel.y.min(0.0);
         }
 
+        force *= wall_weight.0;
         apply_force(&mut velocity.0, force, WALL_MAX_ACCEL, dt);
     }
 }
@@ -449,6 +450,7 @@ fn move_agents(
             &mut Transform,
             &mut Velocity,
             &MaxSpeed,
+            &Damping,
             &PreSteerVelocity,
         ),
         (With<Agent>, Without<Banked>),
@@ -456,19 +458,17 @@ fn move_agents(
     mut banked: Query<(&mut Transform, &mut Velocity), (With<Agent>, With<Banked>)>,
     time: Res<Time>,
 ) {
-    const DAMPING_PER_SECOND: f32 = 0.2;
     const BANKED_DAMPING: f32 = 0.92;
     let dt = time.delta_secs();
-    let free_factor = DAMPING_PER_SECOND.powf(dt);
     let banked_factor = BANKED_DAMPING.powf(dt);
     let max_total_delta = MAX_TOTAL_ACCEL * dt;
 
-    for (mut transform, mut velocity, max_speed, pre_steer) in &mut free {
+    for (mut transform, mut velocity, max_speed, damping, pre_steer) in &mut free {
         let total_delta = velocity.0 - pre_steer.0;
         velocity.0 = pre_steer.0 + total_delta.clamp_length_max(max_total_delta);
         velocity.0 = velocity.0.clamp_length_max(max_speed.0);
         transform.translation += velocity.0.extend(0.0) * dt;
-        velocity.0 *= free_factor;
+        velocity.0 *= damping.0.powf(dt);
     }
 
     for (mut transform, mut velocity) in &mut banked {

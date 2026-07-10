@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use crate::{
     agent::{
-        Agent, AgentAssets, Flee, MaxSpeed, PreSteerVelocity, Velocity, Wander, kind_for_round,
-        random_wander_angle,
+        Agent, AgentAssets, Damping, Flee, MaxSpeed, PreSteerVelocity, Velocity, WallWeight,
+        Wander, kind_for_round, random_wander_angle,
     },
     game::{GameState, StartRound, WorldBounds, difficulty_for_round},
     AppSet,
@@ -128,13 +128,15 @@ fn spawn_agent(commands: &mut Commands, assets: &AgentAssets, bounds: &WorldBoun
         PreSteerVelocity::default(),
         Flee {
             radius: s.flee_radius,
-            strength: s.flee_strength,
+            cursor_weight: s.cursor_weight,
         },
+        WallWeight(s.wall_weight),
         Wander {
             angle: random_wander_angle(&mut rng),
             strength: s.wander_strength,
         },
         MaxSpeed(s.max_speed),
+        Damping(s.damping),
     ));
 }
 
