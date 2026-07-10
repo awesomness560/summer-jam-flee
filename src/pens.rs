@@ -12,10 +12,33 @@ pub struct PenPlugin;
 
 #[derive(Component)]
 struct Pen {
-    radius: f32,
     progress: f32,
-    capacity: f32,
+    goal: f32,
     locked: bool,
+    bound_radius: f32,
+}
+
+/// Square pen — batch-banks everyone inside when count hits goal.
+#[derive(Component)]
+struct ThresholdPen {
+    half_size: f32,
+}
+
+/// Circle pen — banks agents individually after dwell time.
+#[derive(Component)]
+struct DwellPen {
+    radius: f32,
+    time_required: f32,
+    banked: u32,
+}
+
+#[derive(Component)]
+struct AcceptsOnly(AgentKind);
+
+#[derive(Component)]
+struct Banking {
+    time_in_pen: f32,
+    pen: Entity,
 }
 
 #[derive(Component)]
@@ -24,9 +47,6 @@ pub struct Banked {
     orbit_radius: f32,
 }
 
-#[derive(Component)]
-struct BatchBank;
-
 impl Plugin for PenPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Update, setup_round_pens);
@@ -34,8 +54,10 @@ impl Plugin for PenPlugin {
         app.add_systems(
             Update,
             (
-                draw_pen,
-                batch_bank,
+                draw_pens,
+                threshold_bank,
+                update_banking_timers,
+                dwell_bank,
                 orbit_banked,
                 detect_round_cleared,
             )
@@ -44,8 +66,22 @@ impl Plugin for PenPlugin {
     }
 }
 
-fn pen_count_for_round(round: u32) -> usize {
-    1 + round as usize / 4
+fn bank_agent(
+    commands: &mut Commands,
+    agent: Entity,
+    pen: Entity,
+    orbit_radius: f32,
+    assets: &AgentAssets,
+) {
+    commands.entity(agent).remove::<(
+        Flee,
+        PreSteerVelocity,
+        Banking,
+    )>();
+    commands.entity(agent).insert((
+        Banked { pen, orbit_radius },
+        MeshMaterial2d(assets.banked.clone()),
+    ));
 }
 
 fn setup_round_pens(
@@ -53,68 +89,67 @@ fn setup_round_pens(
     mut start_events: MessageReader<StartRound>,
     bounds: Res<WorldBounds>,
     pens: Query<Entity, With<Pen>>,
-    mut pen_transforms: Query<&mut Transform, With<Pen>>,
-    mut pen_data: Query<&mut Pen>,
 ) {
     for event in start_events.read() {
-        let diff = difficulty_for_round(event.round);
-        let count = pen_count_for_round(event.round);
-        let positions = pen_positions(count, &bounds);
-
-        let existing: Vec<Entity> = pens.iter().collect();
-
-        for i in 0..count {
-            if let Some(&entity) = existing.get(i) {
-                if let Ok(mut pen) = pen_data.get_mut(entity) {
-                    pen.progress = 0.0;
-                    pen.capacity = diff.pen_capacity;
-                    pen.locked = false;
-                }
-                if let Ok(mut transform) = pen_transforms.get_mut(entity) {
-                    transform.translation = positions[i].extend(0.0);
-                }
-            } else {
-                commands.spawn((
-                    Pen {
-                        radius: 120.0,
-                        progress: 0.0,
-                        capacity: diff.pen_capacity,
-                        locked: false,
-                    },
-                    BatchBank,
-                    Transform::from_translation(positions[i].extend(0.0)),
-                ));
-            }
+        for entity in &pens {
+            commands.entity(entity).despawn();
         }
 
-        for &entity in existing.iter().skip(count) {
-            commands.entity(entity).despawn();
+        let diff = difficulty_for_round(event.round);
+        let positions = pen_layout(&bounds);
+
+        let threshold_half = 100.0;
+        let threshold_goal = diff.pen_capacity;
+        commands.spawn((
+            Pen {
+                progress: 0.0,
+                goal: threshold_goal,
+                locked: false,
+                bound_radius: threshold_half * 1.15,
+            },
+            ThresholdPen {
+                half_size: threshold_half,
+            },
+            Transform::from_translation(positions[0].extend(0.0)),
+        ));
+
+        let dwell_radius = 110.0;
+        // Circle is easier to fill (one-by-one), so it always asks for more than the square.
+        let dwell_goal = (threshold_goal * 1.4).ceil() as u32;
+        let dwell_bundle = (
+            Pen {
+                progress: 0.0,
+                goal: dwell_goal as f32,
+                locked: false,
+                bound_radius: dwell_radius,
+            },
+            DwellPen {
+                radius: dwell_radius,
+                time_required: 1.5,
+                banked: 0,
+            },
+            Transform::from_translation(positions[1].extend(0.0)),
+        );
+
+        if event.round >= 3 {
+            commands.spawn((
+                dwell_bundle.0,
+                dwell_bundle.1,
+                dwell_bundle.2,
+                AcceptsOnly(AgentKind::Skittish),
+            ));
+        } else {
+            commands.spawn(dwell_bundle);
         }
     }
 }
 
-fn pen_positions(count: usize, bounds: &WorldBounds) -> Vec<Vec2> {
+fn pen_layout(bounds: &WorldBounds) -> [Vec2; 2] {
     let margin = 180.0;
     let (min, max) = playable_area(bounds, margin);
     let center = (min + max) * 0.5;
-    let half = (max - min) * 0.5;
-
-    if count == 1 {
-        return vec![center];
-    }
-
-    let mut rng = rand::rng();
-    (0..count)
-        .map(|i| {
-            let angle = std::f32::consts::TAU * i as f32 / count as f32;
-            let offset = Vec2::new(angle.cos(), angle.sin()) * half * 0.55;
-            let jitter = Vec2::new(
-                rng.random_range(-40.0..40.0),
-                rng.random_range(-40.0..40.0),
-            );
-            (center + offset + jitter).clamp(min, max)
-        })
-        .collect()
+    let offset = (max - min) * 0.22;
+    [center - Vec2::new(offset.x, 0.0), center + Vec2::new(offset.x, 0.0)]
 }
 
 fn playable_area(bounds: &WorldBounds, margin: f32) -> (Vec2, Vec2) {
@@ -125,6 +160,11 @@ fn playable_area(bounds: &WorldBounds, margin: f32) -> (Vec2, Vec2) {
     } else {
         (Vec2::new(-500.0, -280.0), Vec2::new(500.0, 280.0))
     }
+}
+
+fn inside_square(center: Vec2, half: f32, pos: Vec2) -> bool {
+    let d = (pos - center).abs();
+    d.x < half && d.y < half
 }
 
 fn cleanup_pens(
@@ -140,41 +180,95 @@ fn cleanup_pens(
     }
 }
 
-fn draw_pen(mut gizmos: Gizmos, pens: Query<(&Transform, &Pen)>) {
-    for (pen_transform, pen) in &pens {
-        let center = pen_transform.translation.truncate();
+fn draw_pens(
+    mut gizmos: Gizmos,
+    thresholds: Query<(&Transform, &Pen, &ThresholdPen), Without<DwellPen>>,
+    dwells: Query<(&Transform, &Pen, &DwellPen, Option<&AcceptsOnly>)>,
+) {
+    for (transform, pen, threshold) in &thresholds {
+        let center = transform.translation.truncate();
+        let ring_color = pen_ring_color(pen.locked, None);
+        let size = threshold.half_size * 2.0;
+        gizmos.rect_2d(Isometry2d::from_translation(center), Vec2::splat(size), ring_color);
+        draw_square_progress(&mut gizmos, center, threshold.half_size, pen);
+    }
 
-        let ring_color = if pen.locked {
-            Color::srgb(0.4, 0.9, 0.4)
-        } else {
-            Color::srgb(0.9, 0.9, 0.9)
-        };
-        gizmos.circle_2d(center, pen.radius, ring_color);
+    for (transform, pen, dwell, accepts) in &dwells {
+        let center = transform.translation.truncate();
+        let filter = accepts.map(|a| a.0);
+        let ring_color = pen_ring_color(pen.locked, filter);
+        gizmos.circle_2d(center, dwell.radius, ring_color);
+        draw_progress_arc(&mut gizmos, center, pen, dwell.radius);
+    }
+}
 
-        let fraction = (pen.progress / pen.capacity).clamp(0.0, 1.0);
-        if fraction > 0.0 {
-            gizmos
-                .arc_2d(
-                    Isometry2d::from_translation(center),
-                    fraction * std::f32::consts::TAU,
-                    pen.radius,
-                    Color::srgb(0.3, 0.7, 1.0),
-                )
-                .resolution(64);
+fn pen_ring_color(locked: bool, filter: Option<AgentKind>) -> Color {
+    if locked {
+        return Color::srgb(0.4, 0.9, 0.4);
+    }
+    filter
+        .map(|k| k.stats().color)
+        .unwrap_or(Color::srgb(0.9, 0.9, 0.9))
+}
+
+fn draw_progress_arc(gizmos: &mut Gizmos, center: Vec2, pen: &Pen, radius: f32) {
+    let fraction = (pen.progress / pen.goal).clamp(0.0, 1.0);
+    if fraction > 0.0 {
+        gizmos
+            .arc_2d(
+                Isometry2d::from_translation(center),
+                fraction * std::f32::consts::TAU,
+                radius,
+                Color::srgb(0.3, 0.7, 1.0),
+            )
+            .resolution(64);
+    }
+}
+
+/// Walk an inset square perimeter clockwise from the top-left corner.
+/// Inset so the blue stroke isn't z-fighting the white outline.
+fn draw_square_progress(gizmos: &mut Gizmos, center: Vec2, half: f32, pen: &Pen) {
+    let fraction = (pen.progress / pen.goal).clamp(0.0, 1.0);
+    if fraction <= 0.0 {
+        return;
+    }
+
+    let color = Color::srgb(0.3, 0.7, 1.0);
+    let h = half * 0.92;
+    let tl = center + Vec2::new(-h, h);
+    let tr = center + Vec2::new(h, h);
+    let br = center + Vec2::new(h, -h);
+    let bl = center + Vec2::new(-h, -h);
+    let corners = [tl, tr, br, bl, tl];
+
+    let perimeter = h * 8.0;
+    let mut remaining = perimeter * fraction;
+
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[i + 1];
+        let edge_len = (b - a).length();
+        if remaining >= edge_len {
+            gizmos.line_2d(a, b, color);
+            remaining -= edge_len;
+        } else if remaining > 0.0 {
+            let t = remaining / edge_len;
+            gizmos.line_2d(a, a.lerp(b, t), color);
+            break;
         }
     }
 }
 
-fn batch_bank(
+fn threshold_bank(
     mut commands: Commands,
-    mut pens: Query<(Entity, &Transform, &mut Pen), With<BatchBank>>,
+    mut pens: Query<(Entity, &Transform, &mut Pen, &ThresholdPen), Without<DwellPen>>,
     free_agents: Query<(Entity, &Transform, &AgentKind), (With<Agent>, Without<Banked>)>,
     agent_assets: Res<AgentAssets>,
     mut banked_events: MessageWriter<AgentsBanked>,
 ) {
     let mut rng = rand::rng();
 
-    for (pen_entity, pen_transform, mut pen) in &mut pens {
+    for (pen_entity, pen_transform, mut pen, threshold) in &mut pens {
         if pen.locked {
             continue;
         }
@@ -182,40 +276,148 @@ fn batch_bank(
 
         let inside: Vec<(Entity, AgentKind)> = free_agents
             .iter()
-            .filter(|(_, t, _)| t.translation.truncate().distance(center) < pen.radius)
+            .filter(|(_, t, _)| {
+                inside_square(center, threshold.half_size, t.translation.truncate())
+            })
             .map(|(e, _, kind)| (e, *kind))
             .collect();
 
         pen.progress = inside.len() as f32;
 
-        if pen.progress >= pen.capacity {
-            pen.locked = true;
+        if pen.progress < pen.goal {
+            continue;
+        }
 
-            let mut by_kind: HashMap<AgentKind, usize> = HashMap::new();
-            for (_, kind) in &inside {
-                *by_kind.entry(*kind).or_default() += 1;
+        pen.locked = true;
+
+        let mut by_kind: HashMap<AgentKind, usize> = HashMap::new();
+        for (_, kind) in &inside {
+            *by_kind.entry(*kind).or_default() += 1;
+        }
+
+        for (kind, count) in by_kind {
+            banked_events.write(AgentsBanked {
+                count,
+                pen: pen_entity,
+                kind,
+            });
+        }
+
+        for (agent, _) in inside {
+            let orbit_radius = pen.bound_radius * rng.random_range(0.45..0.82);
+            bank_agent(
+                &mut commands,
+                agent,
+                pen_entity,
+                orbit_radius,
+                &agent_assets,
+            );
+        }
+    }
+}
+
+fn update_banking_timers(
+    mut commands: Commands,
+    time: Res<Time>,
+    dwell_pens: Query<(Entity, &Transform, &DwellPen, &Pen, Option<&AcceptsOnly>)>,
+    mut agents: Query<
+        (Entity, &Transform, &AgentKind, Option<&mut Banking>),
+        (With<Agent>, Without<Banked>),
+    >,
+) {
+    const DECAY_RATE: f32 = 2.0;
+    let dt = time.delta_secs();
+    let mut to_clear = Vec::new();
+
+    for (entity, transform, kind, mut banking) in &mut agents {
+        let pos = transform.translation.truncate();
+
+        let mut active_pen = None;
+        for (pen_e, pen_tf, dwell, pen, accepts) in &dwell_pens {
+            if pen.locked {
+                continue;
             }
+            let center = pen_tf.translation.truncate();
+            if pos.distance(center) >= dwell.radius {
+                continue;
+            }
+            if accepts.is_some_and(|a| a.0 != *kind) {
+                continue;
+            }
+            active_pen = Some(pen_e);
+            break;
+        }
 
-            for (kind, count) in by_kind {
-                banked_events.write(AgentsBanked {
-                    count,
-                    pen: pen_entity,
-                    kind,
+        match (active_pen, banking.as_deref_mut()) {
+            (Some(pen_e), Some(b)) if b.pen == pen_e => {
+                b.time_in_pen += dt;
+            }
+            (Some(pen_e), Some(b)) => {
+                b.pen = pen_e;
+                b.time_in_pen = dt;
+            }
+            (Some(pen_e), None) => {
+                commands.entity(entity).insert(Banking {
+                    time_in_pen: dt,
+                    pen: pen_e,
                 });
             }
-
-            for (agent, _) in inside {
-                let orbit_radius = pen.radius * rng.random_range(0.45..0.82);
-                commands
-                    .entity(agent)
-                    .remove::<Flee>()
-                    .remove::<PreSteerVelocity>()
-                    .insert(Banked {
-                        pen: pen_entity,
-                        orbit_radius,
-                    })
-                    .insert(MeshMaterial2d(agent_assets.banked.clone()));
+            (None, Some(b)) => {
+                b.time_in_pen -= DECAY_RATE * dt;
+                if b.time_in_pen <= 0.0 {
+                    to_clear.push(entity);
+                }
             }
+            _ => {}
+        }
+    }
+
+    for entity in to_clear {
+        commands.entity(entity).remove::<Banking>();
+    }
+}
+
+fn dwell_bank(
+    mut commands: Commands,
+    mut dwell_pens: Query<(Entity, &Transform, &mut Pen, &mut DwellPen)>,
+    agents: Query<(Entity, &AgentKind, &Banking), (With<Agent>, Without<Banked>)>,
+    agent_assets: Res<AgentAssets>,
+    mut banked_events: MessageWriter<AgentsBanked>,
+) {
+    let mut rng = rand::rng();
+
+    for (pen_entity, _pen_transform, mut pen, mut dwell) in &mut dwell_pens {
+        if pen.locked {
+            continue;
+        }
+
+        let ready: Vec<(Entity, AgentKind)> = agents
+            .iter()
+            .filter(|(_, _, b)| b.pen == pen_entity && b.time_in_pen >= dwell.time_required)
+            .map(|(e, k, _)| (e, *k))
+            .collect();
+
+        for (agent, kind) in ready {
+            let orbit_radius = pen.bound_radius * rng.random_range(0.45..0.82);
+            bank_agent(
+                &mut commands,
+                agent,
+                pen_entity,
+                orbit_radius,
+                &agent_assets,
+            );
+            dwell.banked += 1;
+            banked_events.write(AgentsBanked {
+                count: 1,
+                pen: pen_entity,
+                kind,
+            });
+        }
+
+        pen.progress = dwell.banked as f32;
+
+        if pen.progress >= pen.goal {
+            pen.locked = true;
         }
     }
 }
@@ -246,14 +448,11 @@ fn orbit_banked(
         let dir = from_center / dist;
         let tangent = Vec2::new(-dir.y, dir.x);
 
-        // Spring toward this agent's own ring, not one shared radius.
         let radial_error = dist - banked.orbit_radius;
         velocity.0 -= dir * SPRING * radial_error * dt;
-
         velocity.0 += tangent * ORBIT_STRENGTH * dt;
 
-        // Stay inside the pen.
-        if dist > pen.radius * 0.92 {
+        if dist > pen.bound_radius * 0.92 {
             velocity.0 -= dir * radial_error.max(0.0) * 4.0 * dt;
         }
 
