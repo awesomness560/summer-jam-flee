@@ -74,38 +74,56 @@ fn layout_for_round(round: u32) -> Vec<PenSpec> {
             },
             PenSpec::Dwell {
                 radius: 100.0,
-                time_required: 1.5,
+                time_required: 0.6,
                 accepts: None,
                 slot: 1,
             },
         ],
-        3..=5 => vec![
+        3..=4 => vec![
             PenSpec::Threshold {
                 half_size: 90.0,
                 slot: 0,
             },
             PenSpec::Dwell {
                 radius: 100.0,
-                time_required: 1.5,
+                time_required: 0.6,
                 accepts: Some(AgentKind::Skittish),
                 slot: 1,
             },
         ],
-        6..=8 => vec![
+        5..=7 => vec![
             PenSpec::Threshold {
                 half_size: 85.0,
                 slot: 0,
             },
             PenSpec::Dwell {
                 radius: 95.0,
-                time_required: 1.4,
-                accepts: Some(AgentKind::Skittish),
+                time_required: 0.55,
+                accepts: Some(AgentKind::Flock),
                 slot: 1,
             },
             PenSpec::Dwell {
                 radius: 95.0,
-                time_required: 1.4,
-                accepts: Some(AgentKind::Anchor),
+                time_required: 0.55,
+                accepts: Some(AgentKind::Skittish),
+                slot: 2,
+            },
+        ],
+        8..=9 => vec![
+            PenSpec::Threshold {
+                half_size: 80.0,
+                slot: 0,
+            },
+            PenSpec::Dwell {
+                radius: 90.0,
+                time_required: 0.5,
+                accepts: Some(AgentKind::Contagious),
+                slot: 1,
+            },
+            PenSpec::Dwell {
+                radius: 90.0,
+                time_required: 0.5,
+                accepts: Some(AgentKind::Flock),
                 slot: 2,
             },
         ],
@@ -120,8 +138,8 @@ fn layout_for_round(round: u32) -> Vec<PenSpec> {
             },
             PenSpec::Dwell {
                 radius: 90.0,
-                time_required: 1.3,
-                accepts: Some(AgentKind::Skittish),
+                time_required: 0.5,
+                accepts: Some(AgentKind::Contagious),
                 slot: 2,
             },
         ],

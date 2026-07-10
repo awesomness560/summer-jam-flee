@@ -47,15 +47,16 @@ pub struct RoundDifficulty {
 }
 
 pub fn difficulty_for_round(round: u32) -> RoundDifficulty {
+    // Soft curve for playtesting higher rounds — population stays high, goals stay low.
     let t = (round.saturating_sub(1) as f32) / (MAX_ROUNDS - 1) as f32;
-    let target = (40.0 + t * 80.0).round() as usize; // 40 → 120
-    let threshold = (12.0 + t * 28.0).round(); // 12 → 40
+    let target = (120.0 + t * 280.0).round() as usize; // 120 → 400
+    let threshold = (8.0 + t * 16.0).round(); // 8 → 24
     RoundDifficulty {
         target_population: target,
-        max_spawn_rate: 4.0 + t * 8.0, // 4 → 12 / sec
+        max_spawn_rate: 18.0 + t * 30.0, // 18 → 48 / sec
         threshold_goal: threshold,
-        dwell_goal: (threshold * 1.4).ceil(), // always > square
-        duration_secs: (65.0 - round as f32 * 2.0).max(40.0),
+        dwell_goal: (threshold * 1.4).ceil(), // ~11 → 34
+        duration_secs: (90.0 - round as f32 * 1.5).max(70.0),
     }
 }
 

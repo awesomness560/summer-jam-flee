@@ -45,7 +45,7 @@ impl Default for PopulationSpawner {
         Self {
             active: false,
             round: 1,
-            spawn_cooldown: Timer::from_seconds(0.12, TimerMode::Repeating),
+            spawn_cooldown: Timer::from_seconds(0.06, TimerMode::Repeating),
             spawn_credit: 0.0,
         }
     }
@@ -90,14 +90,14 @@ fn begin_round_spawn(
         let specs = door_specs(event.round);
         spawn_doors(&mut commands, &specs);
 
-        // Seed a small initial wave so the room isn't empty.
-        let seed = (diff.target_population / 3).max(8);
+        // Seed a large initial wave so the room fills fast.
+        let seed = (diff.target_population * 2 / 3).max(40);
         spawn_seed(&mut commands, &agent_assets, &bounds, seed, &specs);
 
         *spawner = PopulationSpawner {
             active: true,
             round: event.round,
-            spawn_cooldown: Timer::from_seconds(0.12, TimerMode::Repeating),
+            spawn_cooldown: Timer::from_seconds(0.06, TimerMode::Repeating),
             spawn_credit: 0.0,
         };
     }
@@ -112,12 +112,18 @@ fn door_specs(round: u32) -> Vec<(WallSide, f32, f32, AgentKind)> {
     if round >= 3 {
         doors.push((WallSide::Top, 0.4, 35.0, AgentKind::Skittish));
     }
-    if round >= 6 {
-        doors.push((WallSide::Bottom, 0.55, 35.0, AgentKind::Anchor));
+    if round >= 5 {
+        doors.push((WallSide::Bottom, 0.3, 40.0, AgentKind::Flock));
     }
-    if round >= 9 {
-        doors.push((WallSide::Top, 0.75, 30.0, AgentKind::Skittish));
-        doors[1].3 = AgentKind::Anchor;
+    if round >= 6 {
+        doors.push((WallSide::Bottom, 0.7, 35.0, AgentKind::Anchor));
+    }
+    if round >= 8 {
+        doors.push((WallSide::Left, 0.7, 35.0, AgentKind::Contagious));
+    }
+    if round >= 10 {
+        doors.push((WallSide::Top, 0.75, 30.0, AgentKind::Contagious));
+        doors[1].3 = AgentKind::Flock;
     }
 
     doors
@@ -174,7 +180,7 @@ fn tick_population_spawner(
     }
 
     let deficit = diff.target_population - pop.0;
-    let count = can_spawn.min(deficit).min(3);
+    let count = can_spawn.min(deficit).min(12);
 
     let door_list: Vec<&Door> = doors.iter().collect();
     if door_list.is_empty() || count == 0 {

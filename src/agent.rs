@@ -16,27 +16,39 @@ pub enum AgentKind {
     Basic,
     Skittish,
     Anchor,
+    Flock,
+    Contagious,
 }
 
-pub const ALL_KINDS: [AgentKind; 3] = [
+pub const ALL_KINDS: [AgentKind; 5] = [
     AgentKind::Basic,
     AgentKind::Skittish,
     AgentKind::Anchor,
+    AgentKind::Flock,
+    AgentKind::Contagious,
 ];
 
 pub fn kind_for_round(round: u32, rng: &mut impl RngExt) -> AgentKind {
     let roll = rng.random_range(0..100);
     match round {
         1..=2 => AgentKind::Basic,
-        3..=5 => match roll {
+        3..=4 => match roll {
             0..=55 => AgentKind::Basic,
             56..=80 => AgentKind::Skittish,
             _ => AgentKind::Anchor,
         },
-        _ => match roll {
+        5..=7 => match roll {
             0..=35 => AgentKind::Basic,
-            36..=65 => AgentKind::Skittish,
-            _ => AgentKind::Anchor,
+            36..=55 => AgentKind::Skittish,
+            56..=70 => AgentKind::Anchor,
+            _ => AgentKind::Flock,
+        },
+        _ => match roll {
+            0..=25 => AgentKind::Basic,
+            26..=40 => AgentKind::Skittish,
+            41..=55 => AgentKind::Anchor,
+            56..=75 => AgentKind::Flock,
+            _ => AgentKind::Contagious,
         },
     }
 }
@@ -50,6 +62,8 @@ pub struct AgentStats {
     pub max_speed: f32,
     pub wander_strength: f32,
     pub damping: f32,
+    pub cohesion_weight: f32,
+    pub alignment_weight: f32,
     pub score_multiplier: f32,
 }
 
@@ -67,6 +81,8 @@ impl AgentKind {
                 max_speed: 2000.0,
                 wander_strength: 22.0,
                 damping: 0.2,
+                cohesion_weight: 1.0,
+                alignment_weight: 0.0,
                 score_multiplier: 1.0,
             },
             AgentKind::Skittish => AgentStats {
@@ -77,6 +93,8 @@ impl AgentKind {
                 max_speed: 350.0,
                 wander_strength: 15.0,
                 damping: 0.2,
+                cohesion_weight: 0.7,
+                alignment_weight: 0.0,
                 score_multiplier: 1.5,
             },
             AgentKind::Anchor => AgentStats {
@@ -87,7 +105,33 @@ impl AgentKind {
                 max_speed: 130.0,
                 wander_strength: 18.0,
                 damping: 0.78,
+                cohesion_weight: 0.5,
+                alignment_weight: 0.0,
                 score_multiplier: 1.0,
+            },
+            AgentKind::Flock => AgentStats {
+                color: Color::srgb(0.25, 0.85, 0.9),
+                flee_radius: 110.0,
+                cursor_weight: 1.1,
+                wall_weight: 1.0,
+                max_speed: 220.0,
+                wander_strength: 8.0,
+                damping: 0.35,
+                cohesion_weight: 2.8,
+                alignment_weight: 1.0,
+                score_multiplier: 1.3,
+            },
+            AgentKind::Contagious => AgentStats {
+                color: Color::srgb(1.0, 0.45, 0.15),
+                flee_radius: 100.0,
+                cursor_weight: 1.0,
+                wall_weight: 1.0,
+                max_speed: 280.0,
+                wander_strength: 14.0,
+                damping: 0.25,
+                cohesion_weight: 1.3,
+                alignment_weight: 0.0,
+                score_multiplier: 1.4,
             },
         }
     }
@@ -104,7 +148,8 @@ pub struct AgentPlugin;
 #[derive(Resource, Default)]
 struct SpatialHash {
     cell_size: f32,
-    cells: HashMap<IVec2, Vec<(Entity, Vec2)>>,
+    /// (entity, position, velocity, kind) — snapshot for alignment/contagion.
+    cells: HashMap<IVec2, Vec<(Entity, Vec2, Vec2, AgentKind)>>,
 }
 
 #[derive(Resource, Default)]
@@ -156,12 +201,18 @@ const FLEE_MAX_ACCEL: f32 = 6000.0;
 const WALL_MAX_ACCEL: f32 = 2500.0;
 const SEPARATION_MAX_ACCEL: f32 = 2000.0;
 const COHESION_MAX_ACCEL: f32 = 400.0;
+const ALIGNMENT_MAX_ACCEL: f32 = 500.0;
+const CONTAGION_MAX_ACCEL: f32 = 4500.0;
 const WANDER_MAX_ACCEL: f32 = 350.0;
 const MAX_TOTAL_ACCEL: f32 = 8000.0;
 
 const CURSOR_PLATEAU_FRACTION: f32 = 0.35;
-
 const SEPARATION_SATURATION: f32 = 2.5;
+const BASE_COHESION_STRENGTH: f32 = 28.0;
+const BASE_ALIGNMENT_STRENGTH: f32 = 55.0;
+const CONTAGION_SPEED_THRESHOLD: f32 = 80.0;
+const CONTAGION_RADIUS: f32 = 45.0;
+const CONTAGION_STRENGTH: f32 = 2200.0;
 
 impl Plugin for AgentPlugin {
     fn build(&self, app: &mut App) {
@@ -181,6 +232,8 @@ impl Plugin for AgentPlugin {
                     wall_bounce,
                     separation,
                     cohesion,
+                    alignment,
+                    contagion,
                     wander,
                 )
                     .chain()
@@ -211,14 +264,17 @@ fn setup_agent_assets(
 // --- Spatial ---
 
 fn build_spatial_hash(
-    agents: Query<(Entity, &Transform), With<Agent>>,
+    agents: Query<(Entity, &Transform, &Velocity, &AgentKind), With<Agent>>,
     mut hash: ResMut<SpatialHash>,
 ) {
     hash.cells.clear();
-    for (entity, transform) in &agents {
+    for (entity, transform, velocity, kind) in &agents {
         let pos = transform.translation.truncate();
         let cell = hash.cell_of(pos);
-        hash.cells.entry(cell).or_default().push((entity, pos));
+        hash.cells
+            .entry(cell)
+            .or_default()
+            .push((entity, pos, velocity.0, *kind));
     }
 }
 
@@ -329,7 +385,7 @@ fn separation(
                 let Some(bucket) = hash.cells.get(&cell) else {
                     continue;
                 };
-                for &(other, other_pos) in bucket {
+                for &(other, other_pos, _, _) in bucket {
                     if other == entity {
                         continue;
                     }
@@ -359,12 +415,20 @@ fn separation(
 fn cohesion(
     hash: Res<SpatialHash>,
     time: Res<Time>,
-    mut agents: Query<(Entity, &Transform, &mut Velocity), (With<Agent>, Without<Banked>)>,
+    mut agents: Query<
+        (Entity, &Transform, &mut Velocity, &AgentKind),
+        (With<Agent>, Without<Banked>),
+    >,
 ) {
     const RADIUS: f32 = 20.0;
-    const STRENGTH: f32 = 28.0;
+    let dt = time.delta_secs();
 
-    for (entity, transform, mut velocity) in &mut agents {
+    for (entity, transform, mut velocity, kind) in &mut agents {
+        let weight = kind.stats().cohesion_weight;
+        if weight <= 0.0 {
+            continue;
+        }
+
         let pos = transform.translation.truncate();
         let center = hash.cell_of(pos);
 
@@ -377,7 +441,7 @@ fn cohesion(
                 let Some(bucket) = hash.cells.get(&cell) else {
                     continue;
                 };
-                for &(other, other_pos) in bucket {
+                for &(other, other_pos, _, _) in bucket {
                     if other == entity {
                         continue;
                     }
@@ -394,9 +458,124 @@ fn cohesion(
             let toward_flock = (average - pos).normalize_or_zero();
             apply_force(
                 &mut velocity.0,
-                toward_flock * STRENGTH,
+                toward_flock * BASE_COHESION_STRENGTH * weight,
                 COHESION_MAX_ACCEL,
-                time.delta_secs(),
+                dt,
+            );
+        }
+    }
+}
+
+/// Match neighbor velocities — Flock only (alignment_weight > 0).
+fn alignment(
+    hash: Res<SpatialHash>,
+    time: Res<Time>,
+    mut agents: Query<
+        (Entity, &Transform, &mut Velocity, &AgentKind),
+        (With<Agent>, Without<Banked>),
+    >,
+) {
+    const RADIUS: f32 = 28.0;
+    let dt = time.delta_secs();
+
+    for (entity, transform, mut velocity, kind) in &mut agents {
+        let weight = kind.stats().alignment_weight;
+        if weight <= 0.0 {
+            continue;
+        }
+
+        let pos = transform.translation.truncate();
+        let center = hash.cell_of(pos);
+        let mut vel_sum = Vec2::ZERO;
+        let mut count = 0;
+
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let cell = center + IVec2::new(dx, dy);
+                let Some(bucket) = hash.cells.get(&cell) else {
+                    continue;
+                };
+                for &(other, other_pos, other_vel, _) in bucket {
+                    if other == entity {
+                        continue;
+                    }
+                    if pos.distance(other_pos) < RADIUS {
+                        vel_sum += other_vel;
+                        count += 1;
+                    }
+                }
+            }
+        }
+
+        if count > 0 {
+            let avg = vel_sum / count as f32;
+            let steer = avg - velocity.0;
+            apply_force(
+                &mut velocity.0,
+                steer * BASE_ALIGNMENT_STRENGTH * weight,
+                ALIGNMENT_MAX_ACCEL,
+                dt,
+            );
+        }
+    }
+}
+
+/// Same-kind panic chain: a fast Contagious neighbor pushes you along its velocity
+/// (a directed fuse you can aim toward a pen).
+fn contagion(
+    hash: Res<SpatialHash>,
+    time: Res<Time>,
+    mut agents: Query<
+        (Entity, &Transform, &mut Velocity, &AgentKind),
+        (With<Agent>, Without<Banked>),
+    >,
+) {
+    let dt = time.delta_secs();
+
+    for (entity, transform, mut velocity, kind) in &mut agents {
+        if *kind != AgentKind::Contagious {
+            continue;
+        }
+
+        let pos = transform.translation.truncate();
+        let center = hash.cell_of(pos);
+        let mut push = Vec2::ZERO;
+
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let cell = center + IVec2::new(dx, dy);
+                let Some(bucket) = hash.cells.get(&cell) else {
+                    continue;
+                };
+                for &(other, other_pos, other_vel, other_kind) in bucket {
+                    if other == entity {
+                        continue;
+                    }
+                    // Hard invariant: same-color only.
+                    if other_kind != AgentKind::Contagious {
+                        continue;
+                    }
+                    let dist = pos.distance(other_pos);
+                    if dist >= CONTAGION_RADIUS || dist <= 0.0 {
+                        continue;
+                    }
+                    let speed = other_vel.length();
+                    if speed < CONTAGION_SPEED_THRESHOLD {
+                        continue;
+                    }
+                    let falloff = 1.0 - dist / CONTAGION_RADIUS;
+                    let panic = speed / CONTAGION_SPEED_THRESHOLD;
+                    push += other_vel.normalize_or_zero() * falloff * panic;
+                }
+            }
+        }
+
+        if push.length_squared() > 0.0 {
+            apply_force(
+                &mut velocity.0,
+                push * CONTAGION_STRENGTH,
+                CONTAGION_MAX_ACCEL,
+                dt,
             );
         }
     }
