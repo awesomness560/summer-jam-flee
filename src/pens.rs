@@ -1,9 +1,10 @@
 use bevy::prelude::*;
+use bevy::platform::collections::HashMap;
 use rand::RngExt;
 
 use crate::{
     AppSet,
-    agent::{Agent, AgentAssets, Flee, Velocity},
+    agent::{Agent, AgentAssets, AgentKind, Flee, PreSteerVelocity, Velocity},
     game::{AgentsBanked, GameState, RoundCleared, StartRound, WorldBounds, difficulty_for_round},
 };
 
@@ -20,6 +21,7 @@ struct Pen {
 #[derive(Component)]
 pub struct Banked {
     pen: Entity,
+    orbit_radius: f32,
 }
 
 #[derive(Component)]
@@ -166,35 +168,52 @@ fn draw_pen(mut gizmos: Gizmos, pens: Query<(&Transform, &Pen)>) {
 fn batch_bank(
     mut commands: Commands,
     mut pens: Query<(Entity, &Transform, &mut Pen), With<BatchBank>>,
-    free_agents: Query<(Entity, &Transform), (With<Agent>, Without<Banked>)>,
+    free_agents: Query<(Entity, &Transform, &AgentKind), (With<Agent>, Without<Banked>)>,
     agent_assets: Res<AgentAssets>,
     mut banked_events: MessageWriter<AgentsBanked>,
 ) {
+    let mut rng = rand::rng();
+
     for (pen_entity, pen_transform, mut pen) in &mut pens {
         if pen.locked {
             continue;
         }
         let center = pen_transform.translation.truncate();
 
-        let inside: Vec<Entity> = free_agents
+        let inside: Vec<(Entity, AgentKind)> = free_agents
             .iter()
-            .filter(|(_, t)| t.translation.truncate().distance(center) < pen.radius)
-            .map(|(e, _)| e)
+            .filter(|(_, t, _)| t.translation.truncate().distance(center) < pen.radius)
+            .map(|(e, _, kind)| (e, *kind))
             .collect();
 
         pen.progress = inside.len() as f32;
 
         if pen.progress >= pen.capacity {
             pen.locked = true;
-            banked_events.write(AgentsBanked {
-                count: inside.len(),
-                pen: pen_entity,
-            });
-            for agent in inside {
+
+            let mut by_kind: HashMap<AgentKind, usize> = HashMap::new();
+            for (_, kind) in &inside {
+                *by_kind.entry(*kind).or_default() += 1;
+            }
+
+            for (kind, count) in by_kind {
+                banked_events.write(AgentsBanked {
+                    count,
+                    pen: pen_entity,
+                    kind,
+                });
+            }
+
+            for (agent, _) in inside {
+                let orbit_radius = pen.radius * rng.random_range(0.45..0.82);
                 commands
                     .entity(agent)
                     .remove::<Flee>()
-                    .insert(Banked { pen: pen_entity })
+                    .remove::<PreSteerVelocity>()
+                    .insert(Banked {
+                        pen: pen_entity,
+                        orbit_radius,
+                    })
                     .insert(MeshMaterial2d(agent_assets.banked.clone()));
             }
         }
@@ -203,23 +222,42 @@ fn batch_bank(
 
 fn orbit_banked(
     time: Res<Time>,
-    pens: Query<&Transform, With<Pen>>,
-    mut banked: Query<(&Transform, &mut Velocity, &Banked), Without<Pen>>,
+    pens: Query<(&Transform, &Pen), With<Pen>>,
+    mut banked: Query<(&Transform, &mut Velocity, &Banked), (Without<Pen>, With<Agent>)>,
 ) {
-    const ORBIT_STRENGTH: f32 = 300.0;
-    const PULL_STRENGTH: f32 = 400.0;
+    const ORBIT_STRENGTH: f32 = 220.0;
+    const SPRING: f32 = 140.0;
+    const MAX_SPEED: f32 = 110.0;
+
+    let dt = time.delta_secs();
 
     for (transform, mut velocity, banked) in &mut banked {
-        let Ok(pen_transform) = pens.get(banked.pen) else {
+        let Ok((pen_transform, pen)) = pens.get(banked.pen) else {
             continue;
         };
         let center = pen_transform.translation.truncate();
         let pos = transform.translation.truncate();
 
-        let from_center = pos - center;
-        let tangent = Vec2::new(-from_center.y, from_center.x).normalize_or_zero();
-        velocity.0 += tangent * ORBIT_STRENGTH * time.delta_secs();
-        velocity.0 -= from_center.normalize_or_zero() * PULL_STRENGTH * time.delta_secs();
+        let mut from_center = pos - center;
+        if from_center.length_squared() < 1.0 {
+            from_center = Vec2::X;
+        }
+        let dist = from_center.length();
+        let dir = from_center / dist;
+        let tangent = Vec2::new(-dir.y, dir.x);
+
+        // Spring toward this agent's own ring, not one shared radius.
+        let radial_error = dist - banked.orbit_radius;
+        velocity.0 -= dir * SPRING * radial_error * dt;
+
+        velocity.0 += tangent * ORBIT_STRENGTH * dt;
+
+        // Stay inside the pen.
+        if dist > pen.radius * 0.92 {
+            velocity.0 -= dir * radial_error.max(0.0) * 4.0 * dt;
+        }
+
+        velocity.0 = velocity.0.clamp_length_max(MAX_SPEED);
     }
 }
 

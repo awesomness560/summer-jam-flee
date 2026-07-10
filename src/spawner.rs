@@ -3,7 +3,10 @@ use rand::RngExt;
 use std::time::Duration;
 
 use crate::{
-    agent::{Agent, AgentAssets, Flee, Velocity, Wander},
+    agent::{
+        Agent, AgentAssets, Flee, MaxSpeed, PreSteerVelocity, Velocity, Wander, kind_for_round,
+        random_wander_angle,
+    },
     game::{GameState, StartRound, WorldBounds, difficulty_for_round},
     AppSet,
 };
@@ -15,16 +18,18 @@ struct AgentSpawner {
     active: bool,
     remaining: usize,
     interval: Timer,
+    round: u32,
 }
 
 impl AgentSpawner {
-    fn for_trickle(trickle_count: usize, duration_secs: f32) -> Self {
+    fn for_trickle(trickle_count: usize, duration_secs: f32, round: u32) -> Self {
         let interval_secs = duration_secs / trickle_count.max(1) as f32;
 
         Self {
             active: trickle_count > 0,
             remaining: trickle_count,
             interval: Timer::from_seconds(interval_secs.max(0.03), TimerMode::Repeating),
+            round,
         }
     }
 }
@@ -64,8 +69,8 @@ fn begin_round_spawn(
         let burst = burst.min(diff.agent_count);
         let trickle = diff.agent_count - burst;
 
-        spawn_agents(&mut commands, &agent_assets, &bounds, burst);
-        *spawner = AgentSpawner::for_trickle(trickle, diff.spawn_duration_secs);
+        spawn_agents(&mut commands, &agent_assets, &bounds, burst, event.round);
+        *spawner = AgentSpawner::for_trickle(trickle, diff.spawn_duration_secs, event.round);
     }
 }
 
@@ -87,7 +92,7 @@ fn tick_spawner(
         return;
     }
 
-    spawn_agent(&mut commands, &agent_assets, &bounds);
+    spawn_agent(&mut commands, &agent_assets, &bounds, spawner.round);
     spawner.remaining -= 1;
 
     if spawner.remaining == 0 {
@@ -100,27 +105,40 @@ fn spawn_agents(
     assets: &AgentAssets,
     bounds: &WorldBounds,
     count: usize,
+    round: u32,
 ) {
     for _ in 0..count {
-        spawn_agent(commands, assets, bounds);
+        spawn_agent(commands, assets, bounds, round);
     }
 }
 
-fn spawn_agent(commands: &mut Commands, assets: &AgentAssets, bounds: &WorldBounds) {
-    let pos = offscreen_position(bounds);
+fn spawn_agent(commands: &mut Commands, assets: &AgentAssets, bounds: &WorldBounds, round: u32) {
+    let mut rng = rand::rng();
+    let kind = kind_for_round(round, &mut rng);
+    let s = kind.stats();
+    let pos = offscreen_position(bounds, &mut rng);
+
     commands.spawn((
         Agent,
+        kind,
         Mesh2d(assets.mesh.clone()),
-        MeshMaterial2d(assets.normal.clone()),
+        MeshMaterial2d(assets.materials[&kind].clone()),
         Transform::from_translation(pos.extend(0.0)),
         Velocity::default(),
-        Flee { flee_radius: 150.0 },
-        Wander::default(),
+        PreSteerVelocity::default(),
+        Flee {
+            radius: s.flee_radius,
+            strength: s.flee_strength,
+        },
+        Wander {
+            angle: random_wander_angle(&mut rng),
+            strength: s.wander_strength,
+        },
+        MaxSpeed(s.max_speed),
     ));
 }
 
-fn offscreen_position(bounds: &WorldBounds) -> Vec2 {
-    let mut rng = rand::rng();
+fn offscreen_position(bounds: &WorldBounds, rng: &mut impl RngExt) -> Vec2 {
     let (min, max) = playable_bounds(bounds);
     let outside = 100.0;
 

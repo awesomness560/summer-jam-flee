@@ -12,9 +12,7 @@ pub struct CursorWorld {
 impl Plugin for CursorPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(CursorWorld { cursor_pos: None });
-
         app.add_systems(Update, update_cursor_pos.in_set(AppSet::Input));
-        // app.add_systems(Update, draw_cursor_gizmo);
     }
 }
 
@@ -37,10 +35,3 @@ fn update_cursor_pos(
 
     cursor_world.cursor_pos = Some(world_pos);
 }
-
-// fn draw_cursor_gizmo(mut gizmos: Gizmos, cursor_world: Res<CursorWorld>) {
-//     let Some(pos) = cursor_world.cursor_pos else {
-//         return; // cursor off-window, draw nothing
-//     };
-//     gizmos.circle_2d(pos, 5.0, Color::WHITE);
-// }

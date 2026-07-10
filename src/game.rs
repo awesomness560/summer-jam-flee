@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 
 use crate::AppSet;
+use crate::agent::AgentKind;
 
 pub struct GamePlugin;
 
@@ -94,6 +95,7 @@ impl Plugin for GamePlugin {
 pub struct AgentsBanked {
     pub count: usize,
     pub pen: Entity,
+    pub kind: AgentKind,
 }
 
 #[derive(Resource, Default)]
@@ -162,8 +164,9 @@ fn update_world_bounds(
 
 fn score_bankings(mut banked_events: MessageReader<AgentsBanked>, mut score: ResMut<Score>) {
     for event in banked_events.read() {
-        let points = event.count as u32 * event.count as u32;
-        score.0 += points;
+        let base = event.count as u32 * event.count as u32;
+        let multiplier = event.kind.stats().score_multiplier;
+        score.0 += (base as f32 * multiplier).round() as u32;
     }
 }
 
