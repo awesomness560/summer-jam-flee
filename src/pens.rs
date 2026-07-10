@@ -5,7 +5,10 @@ use rand::RngExt;
 use crate::{
     AppSet,
     agent::{Agent, AgentAssets, AgentKind, Flee, PreSteerVelocity, Velocity},
-    game::{AgentsBanked, GameState, RoundCleared, StartRound, WorldBounds, difficulty_for_round},
+    game::{
+        AgentsBanked, GameState, RoundCleared, RoundDifficulty, StartRound, WorldBounds,
+        difficulty_for_round,
+    },
 };
 
 pub struct PenPlugin;
@@ -47,6 +50,84 @@ pub struct Banked {
     orbit_radius: f32,
 }
 
+/// Per-round pen recipe — spawned from data, not hardcoded pairs.
+#[derive(Clone, Copy)]
+enum PenSpec {
+    Threshold {
+        half_size: f32,
+        slot: usize,
+    },
+    Dwell {
+        radius: f32,
+        time_required: f32,
+        accepts: Option<AgentKind>,
+        slot: usize,
+    },
+}
+
+fn layout_for_round(round: u32) -> Vec<PenSpec> {
+    match round {
+        1..=2 => vec![
+            PenSpec::Threshold {
+                half_size: 90.0,
+                slot: 0,
+            },
+            PenSpec::Dwell {
+                radius: 100.0,
+                time_required: 1.5,
+                accepts: None,
+                slot: 1,
+            },
+        ],
+        3..=5 => vec![
+            PenSpec::Threshold {
+                half_size: 90.0,
+                slot: 0,
+            },
+            PenSpec::Dwell {
+                radius: 100.0,
+                time_required: 1.5,
+                accepts: Some(AgentKind::Skittish),
+                slot: 1,
+            },
+        ],
+        6..=8 => vec![
+            PenSpec::Threshold {
+                half_size: 85.0,
+                slot: 0,
+            },
+            PenSpec::Dwell {
+                radius: 95.0,
+                time_required: 1.4,
+                accepts: Some(AgentKind::Skittish),
+                slot: 1,
+            },
+            PenSpec::Dwell {
+                radius: 95.0,
+                time_required: 1.4,
+                accepts: Some(AgentKind::Anchor),
+                slot: 2,
+            },
+        ],
+        _ => vec![
+            PenSpec::Threshold {
+                half_size: 80.0,
+                slot: 0,
+            },
+            PenSpec::Threshold {
+                half_size: 80.0,
+                slot: 1,
+            },
+            PenSpec::Dwell {
+                radius: 90.0,
+                time_required: 1.3,
+                accepts: Some(AgentKind::Skittish),
+                slot: 2,
+            },
+        ],
+    }
+}
+
 impl Plugin for PenPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Update, setup_round_pens);
@@ -73,11 +154,9 @@ fn bank_agent(
     orbit_radius: f32,
     assets: &AgentAssets,
 ) {
-    commands.entity(agent).remove::<(
-        Flee,
-        PreSteerVelocity,
-        Banking,
-    )>();
+    commands
+        .entity(agent)
+        .remove::<(Flee, PreSteerVelocity, Banking)>();
     commands.entity(agent).insert((
         Banked { pen, orbit_radius },
         MeshMaterial2d(assets.banked.clone()),
@@ -96,60 +175,82 @@ fn setup_round_pens(
         }
 
         let diff = difficulty_for_round(event.round);
-        let positions = pen_layout(&bounds);
+        let layout = layout_for_round(event.round);
+        let positions = slot_positions(layout.len().max(1), &bounds);
 
-        let threshold_half = 100.0;
-        let threshold_goal = diff.pen_capacity;
-        commands.spawn((
-            Pen {
-                progress: 0.0,
-                goal: threshold_goal,
-                locked: false,
-                bound_radius: threshold_half * 1.15,
-            },
-            ThresholdPen {
-                half_size: threshold_half,
-            },
-            Transform::from_translation(positions[0].extend(0.0)),
-        ));
-
-        let dwell_radius = 110.0;
-        // Circle is easier to fill (one-by-one), so it always asks for more than the square.
-        let dwell_goal = (threshold_goal * 1.4).ceil() as u32;
-        let dwell_bundle = (
-            Pen {
-                progress: 0.0,
-                goal: dwell_goal as f32,
-                locked: false,
-                bound_radius: dwell_radius,
-            },
-            DwellPen {
-                radius: dwell_radius,
-                time_required: 1.5,
-                banked: 0,
-            },
-            Transform::from_translation(positions[1].extend(0.0)),
-        );
-
-        if event.round >= 3 {
-            commands.spawn((
-                dwell_bundle.0,
-                dwell_bundle.1,
-                dwell_bundle.2,
-                AcceptsOnly(AgentKind::Skittish),
-            ));
-        } else {
-            commands.spawn(dwell_bundle);
+        for spec in layout {
+            spawn_pen_from_spec(&mut commands, spec, &positions, &diff);
         }
     }
 }
 
-fn pen_layout(bounds: &WorldBounds) -> [Vec2; 2] {
+fn spawn_pen_from_spec(
+    commands: &mut Commands,
+    spec: PenSpec,
+    positions: &[Vec2],
+    diff: &RoundDifficulty,
+) {
+    match spec {
+        PenSpec::Threshold { half_size, slot } => {
+            let pos = positions[slot.min(positions.len() - 1)];
+            commands.spawn((
+                Pen {
+                    progress: 0.0,
+                    goal: diff.threshold_goal,
+                    locked: false,
+                    bound_radius: half_size * 1.15,
+                },
+                ThresholdPen { half_size },
+                Transform::from_translation(pos.extend(0.0)),
+            ));
+        }
+        PenSpec::Dwell {
+            radius,
+            time_required,
+            accepts,
+            slot,
+        } => {
+            let pos = positions[slot.min(positions.len() - 1)];
+            let entity = commands
+                .spawn((
+                    Pen {
+                        progress: 0.0,
+                        goal: diff.dwell_goal,
+                        locked: false,
+                        bound_radius: radius,
+                    },
+                    DwellPen {
+                        radius,
+                        time_required,
+                        banked: 0,
+                    },
+                    Transform::from_translation(pos.extend(0.0)),
+                ))
+                .id();
+            if let Some(kind) = accepts {
+                commands.entity(entity).insert(AcceptsOnly(kind));
+            }
+        }
+    }
+}
+
+fn slot_positions(count: usize, bounds: &WorldBounds) -> Vec<Vec2> {
     let margin = 180.0;
     let (min, max) = playable_area(bounds, margin);
     let center = (min + max) * 0.5;
-    let offset = (max - min) * 0.22;
-    [center - Vec2::new(offset.x, 0.0), center + Vec2::new(offset.x, 0.0)]
+    let half = (max - min) * 0.5;
+
+    if count == 1 {
+        return vec![center];
+    }
+
+    (0..count)
+        .map(|i| {
+            let angle = std::f32::consts::TAU * i as f32 / count as f32 - std::f32::consts::FRAC_PI_2;
+            let offset = Vec2::new(angle.cos(), angle.sin()) * half * 0.5;
+            (center + offset).clamp(min, max)
+        })
+        .collect()
 }
 
 fn playable_area(bounds: &WorldBounds, margin: f32) -> (Vec2, Vec2) {

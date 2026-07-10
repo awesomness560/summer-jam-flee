@@ -4,58 +4,77 @@ use std::time::Duration;
 
 use crate::{
     agent::{
-        Agent, AgentAssets, Damping, Flee, MaxSpeed, PreSteerVelocity, Velocity, WallWeight,
-        Wander, kind_for_round, random_wander_angle,
+        Agent, AgentAssets, AgentKind, Damping, Flee, MaxSpeed, PreSteerVelocity, Velocity,
+        WallWeight, Wander, random_wander_angle,
     },
-    game::{GameState, StartRound, WorldBounds, difficulty_for_round},
+    game::{ActivePopulation, GameState, StartRound, WorldBounds, difficulty_for_round},
     AppSet,
 };
 
 pub struct SpawnerPlugin;
 
-#[derive(Resource, Default)]
-struct AgentSpawner {
-    active: bool,
-    remaining: usize,
-    interval: Timer,
-    round: u32,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WallSide {
+    Top,
+    Bottom,
+    Left,
+    Right,
 }
 
-impl AgentSpawner {
-    fn for_trickle(trickle_count: usize, duration_secs: f32, round: u32) -> Self {
-        let interval_secs = duration_secs / trickle_count.max(1) as f32;
+/// One-way doorway in a wall. Color = the type it emits (telegraph).
+#[derive(Component)]
+struct Door {
+    side: WallSide,
+    /// 0..1 position along the wall.
+    along: f32,
+    half_width: f32,
+    kind: AgentKind,
+}
 
+#[derive(Resource)]
+struct PopulationSpawner {
+    active: bool,
+    round: u32,
+    spawn_cooldown: Timer,
+    /// Accrues spawn budget from max_spawn_rate * dt.
+    spawn_credit: f32,
+}
+
+impl Default for PopulationSpawner {
+    fn default() -> Self {
         Self {
-            active: trickle_count > 0,
-            remaining: trickle_count,
-            interval: Timer::from_seconds(interval_secs.max(0.03), TimerMode::Repeating),
-            round,
+            active: false,
+            round: 1,
+            spawn_cooldown: Timer::from_seconds(0.12, TimerMode::Repeating),
+            spawn_credit: 0.0,
         }
     }
 }
 
 impl Plugin for SpawnerPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<AgentSpawner>();
+        app.init_resource::<PopulationSpawner>();
         app.add_systems(
             Update,
             begin_round_spawn.run_if(in_state(GameState::Playing)),
         );
         app.add_systems(
             Update,
-            tick_spawner
+            (draw_doors, tick_population_spawner)
                 .after(begin_round_spawn)
                 .in_set(AppSet::Spatial)
                 .run_if(in_state(GameState::Playing)),
         );
+        app.add_systems(OnExit(GameState::Playing), cleanup_doors);
     }
 }
 
 fn begin_round_spawn(
     mut commands: Commands,
     mut start_events: MessageReader<StartRound>,
-    mut spawner: ResMut<AgentSpawner>,
+    mut spawner: ResMut<PopulationSpawner>,
     agents: Query<Entity, With<Agent>>,
+    doors: Query<Entity, With<Door>>,
     bounds: Res<WorldBounds>,
     agent_assets: Res<AgentAssets>,
 ) {
@@ -63,60 +82,146 @@ fn begin_round_spawn(
         for entity in &agents {
             commands.entity(entity).despawn();
         }
+        for entity in &doors {
+            commands.entity(entity).despawn();
+        }
 
         let diff = difficulty_for_round(event.round);
-        let burst = ((diff.agent_count as f32) * diff.spawn_burst_fraction).floor() as usize;
-        let burst = burst.min(diff.agent_count);
-        let trickle = diff.agent_count - burst;
+        let specs = door_specs(event.round);
+        spawn_doors(&mut commands, &specs);
 
-        spawn_agents(&mut commands, &agent_assets, &bounds, burst, event.round);
-        *spawner = AgentSpawner::for_trickle(trickle, diff.spawn_duration_secs, event.round);
+        // Seed a small initial wave so the room isn't empty.
+        let seed = (diff.target_population / 3).max(8);
+        spawn_seed(&mut commands, &agent_assets, &bounds, seed, &specs);
+
+        *spawner = PopulationSpawner {
+            active: true,
+            round: event.round,
+            spawn_cooldown: Timer::from_seconds(0.12, TimerMode::Repeating),
+            spawn_credit: 0.0,
+        };
     }
 }
 
-fn tick_spawner(
+fn door_specs(round: u32) -> Vec<(WallSide, f32, f32, AgentKind)> {
+    let mut doors = vec![
+        (WallSide::Left, 0.35, 40.0, AgentKind::Basic),
+        (WallSide::Right, 0.65, 40.0, AgentKind::Basic),
+    ];
+
+    if round >= 3 {
+        doors.push((WallSide::Top, 0.4, 35.0, AgentKind::Skittish));
+    }
+    if round >= 6 {
+        doors.push((WallSide::Bottom, 0.55, 35.0, AgentKind::Anchor));
+    }
+    if round >= 9 {
+        doors.push((WallSide::Top, 0.75, 30.0, AgentKind::Skittish));
+        doors[1].3 = AgentKind::Anchor;
+    }
+
+    doors
+}
+
+fn spawn_doors(commands: &mut Commands, specs: &[(WallSide, f32, f32, AgentKind)]) {
+    for &(side, along, half_width, kind) in specs {
+        commands.spawn(Door {
+            side,
+            along,
+            half_width,
+            kind,
+        });
+    }
+}
+
+fn cleanup_doors(mut commands: Commands, doors: Query<Entity, With<Door>>) {
+    for entity in &doors {
+        commands.entity(entity).despawn();
+    }
+}
+
+fn tick_population_spawner(
     mut commands: Commands,
     time: Res<Time>,
-    mut spawner: ResMut<AgentSpawner>,
+    mut spawner: ResMut<PopulationSpawner>,
+    pop: Res<ActivePopulation>,
     bounds: Res<WorldBounds>,
     agent_assets: Res<AgentAssets>,
+    doors: Query<&Door>,
 ) {
     if !spawner.active {
         return;
     }
 
+    let diff = difficulty_for_round(spawner.round);
     let dt = time.delta_secs().min(0.05);
-    spawner.interval.tick(Duration::from_secs_f32(dt));
 
-    if !spawner.interval.just_finished() {
+    spawner.spawn_credit += diff.max_spawn_rate * dt;
+    spawner.spawn_cooldown.tick(Duration::from_secs_f32(dt));
+
+    if !spawner.spawn_cooldown.just_finished() {
         return;
     }
 
-    spawn_agent(&mut commands, &agent_assets, &bounds, spawner.round);
-    spawner.remaining -= 1;
-
-    if spawner.remaining == 0 {
-        spawner.active = false;
+    if pop.0 >= diff.target_population {
+        spawner.spawn_credit = spawner.spawn_credit.min(1.0);
+        return;
     }
+
+    let can_spawn = spawner.spawn_credit.floor() as usize;
+    if can_spawn == 0 {
+        return;
+    }
+
+    let deficit = diff.target_population - pop.0;
+    let count = can_spawn.min(deficit).min(3);
+
+    let door_list: Vec<&Door> = doors.iter().collect();
+    if door_list.is_empty() || count == 0 {
+        return;
+    }
+
+    let mut rng = rand::rng();
+    for _ in 0..count {
+        let door = door_list[rng.random_range(0..door_list.len())];
+        spawn_agent_at_door(&mut commands, &agent_assets, &bounds, door, &mut rng);
+    }
+    spawner.spawn_credit -= count as f32;
 }
 
-fn spawn_agents(
+fn spawn_seed(
     commands: &mut Commands,
     assets: &AgentAssets,
     bounds: &WorldBounds,
     count: usize,
-    round: u32,
+    specs: &[(WallSide, f32, f32, AgentKind)],
 ) {
+    if specs.is_empty() {
+        return;
+    }
+    let mut rng = rand::rng();
     for _ in 0..count {
-        spawn_agent(commands, assets, bounds, round);
+        let (side, along, half_width, kind) = specs[rng.random_range(0..specs.len())];
+        let door = Door {
+            side,
+            along,
+            half_width,
+            kind,
+        };
+        spawn_agent_at_door(commands, assets, bounds, &door, &mut rng);
     }
 }
 
-fn spawn_agent(commands: &mut Commands, assets: &AgentAssets, bounds: &WorldBounds, round: u32) {
-    let mut rng = rand::rng();
-    let kind = kind_for_round(round, &mut rng);
+fn spawn_agent_at_door(
+    commands: &mut Commands,
+    assets: &AgentAssets,
+    bounds: &WorldBounds,
+    door: &Door,
+    rng: &mut impl RngExt,
+) {
+    let kind = door.kind;
     let s = kind.stats();
-    let pos = offscreen_position(bounds, &mut rng);
+    let pos = door_spawn_position(bounds, door, rng);
 
     commands.spawn((
         Agent,
@@ -132,7 +237,7 @@ fn spawn_agent(commands: &mut Commands, assets: &AgentAssets, bounds: &WorldBoun
         },
         WallWeight(s.wall_weight),
         Wander {
-            angle: random_wander_angle(&mut rng),
+            angle: random_wander_angle(rng),
             strength: s.wander_strength,
         },
         MaxSpeed(s.max_speed),
@@ -140,16 +245,84 @@ fn spawn_agent(commands: &mut Commands, assets: &AgentAssets, bounds: &WorldBoun
     ));
 }
 
-fn offscreen_position(bounds: &WorldBounds, rng: &mut impl RngExt) -> Vec2 {
+fn door_spawn_position(bounds: &WorldBounds, door: &Door, rng: &mut impl RngExt) -> Vec2 {
     let (min, max) = playable_bounds(bounds);
-    let outside = 100.0;
+    let outside = 30.0;
+    let jitter = rng.random_range(-door.half_width..door.half_width);
 
-    match rng.random_range(0..4) {
-        0 => Vec2::new(rng.random_range(min.x..max.x), max.y + outside),
-        1 => Vec2::new(rng.random_range(min.x..max.x), min.y - outside),
-        2 => Vec2::new(min.x - outside, rng.random_range(min.y..max.y)),
-        _ => Vec2::new(max.x + outside, rng.random_range(min.y..max.y)),
+    match door.side {
+        WallSide::Top => {
+            let x = lerp(min.x, max.x, door.along) + jitter;
+            Vec2::new(x, max.y + outside)
+        }
+        WallSide::Bottom => {
+            let x = lerp(min.x, max.x, door.along) + jitter;
+            Vec2::new(x, min.y - outside)
+        }
+        WallSide::Left => {
+            let y = lerp(min.y, max.y, door.along) + jitter;
+            Vec2::new(min.x - outside, y)
+        }
+        WallSide::Right => {
+            let y = lerp(min.y, max.y, door.along) + jitter;
+            Vec2::new(max.x + outside, y)
+        }
     }
+}
+
+fn draw_doors(mut gizmos: Gizmos, doors: Query<&Door>, bounds: Res<WorldBounds>) {
+    let (min, max) = playable_bounds(&bounds);
+
+    for door in &doors {
+        let color = door.kind.stats().color;
+        let (a, b) = door_segment(min, max, door);
+        gizmos.line_2d(a, b, color);
+        let mid = (a + b) * 0.5;
+        let inward = match door.side {
+            WallSide::Top => Vec2::NEG_Y * 18.0,
+            WallSide::Bottom => Vec2::Y * 18.0,
+            WallSide::Left => Vec2::X * 18.0,
+            WallSide::Right => Vec2::NEG_X * 18.0,
+        };
+        gizmos.line_2d(mid, mid + inward, color);
+    }
+}
+
+fn door_segment(min: Vec2, max: Vec2, door: &Door) -> (Vec2, Vec2) {
+    match door.side {
+        WallSide::Top => {
+            let x = lerp(min.x, max.x, door.along);
+            (
+                Vec2::new(x - door.half_width, max.y),
+                Vec2::new(x + door.half_width, max.y),
+            )
+        }
+        WallSide::Bottom => {
+            let x = lerp(min.x, max.x, door.along);
+            (
+                Vec2::new(x - door.half_width, min.y),
+                Vec2::new(x + door.half_width, min.y),
+            )
+        }
+        WallSide::Left => {
+            let y = lerp(min.y, max.y, door.along);
+            (
+                Vec2::new(min.x, y - door.half_width),
+                Vec2::new(min.x, y + door.half_width),
+            )
+        }
+        WallSide::Right => {
+            let y = lerp(min.y, max.y, door.along);
+            (
+                Vec2::new(max.x, y - door.half_width),
+                Vec2::new(max.x, y + door.half_width),
+            )
+        }
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
 
 fn playable_bounds(bounds: &WorldBounds) -> (Vec2, Vec2) {

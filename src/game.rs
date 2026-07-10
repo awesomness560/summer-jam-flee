@@ -37,22 +37,31 @@ pub struct RoundCleared;
 
 #[derive(Resource)]
 pub struct RoundDifficulty {
-    pub agent_count: usize,
-    pub pen_capacity: f32,
+    /// Free (unbanked) agents to aim for.
+    pub target_population: usize,
+    /// Max agents spawned per second while below target.
+    pub max_spawn_rate: f32,
+    pub threshold_goal: f32,
+    pub dwell_goal: f32,
     pub duration_secs: f32,
-    pub spawn_duration_secs: f32,
-    pub spawn_burst_fraction: f32,
 }
 
 pub fn difficulty_for_round(round: u32) -> RoundDifficulty {
+    let t = (round.saturating_sub(1) as f32) / (MAX_ROUNDS - 1) as f32;
+    let target = (40.0 + t * 80.0).round() as usize; // 40 → 120
+    let threshold = (12.0 + t * 28.0).round(); // 12 → 40
     RoundDifficulty {
-        agent_count: 2500 + round as usize * 150,
-        pen_capacity: (700.0 - round as f32 * 25.0).max(400.0),
+        target_population: target,
+        max_spawn_rate: 4.0 + t * 8.0, // 4 → 12 / sec
+        threshold_goal: threshold,
+        dwell_goal: (threshold * 1.4).ceil(), // always > square
         duration_secs: (65.0 - round as f32 * 2.0).max(40.0),
-        spawn_duration_secs: (25.0 - round as f32).max(12.0),
-        spawn_burst_fraction: (0.8 - round as f32 * 0.01).max(0.65),
     }
 }
+
+/// Live count of free (unbanked) agents — drives the self-regulating spawner.
+#[derive(Resource, Default)]
+pub struct ActivePopulation(pub usize);
 
 impl Plugin for GamePlugin {
     fn build(&self, app: &mut App) {
@@ -60,6 +69,7 @@ impl Plugin for GamePlugin {
         app.insert_resource(Score::default());
         app.insert_resource(Round::default());
         app.insert_resource(RoundTimer::new(60.0));
+        app.insert_resource(ActivePopulation::default());
 
         app.add_message::<AgentsBanked>();
         app.add_message::<StartRound>();
@@ -86,7 +96,13 @@ impl Plugin for GamePlugin {
         );
         app.add_systems(
             Update,
-            (tick_round, score_bankings, handle_round_cleared).run_if(in_state(GameState::Playing)),
+            (
+                count_active_population,
+                tick_round,
+                score_bankings,
+                handle_round_cleared,
+            )
+                .run_if(in_state(GameState::Playing)),
         );
     }
 }
@@ -160,6 +176,13 @@ fn update_world_bounds(
     };
     bounds.min = top_left.min(bottom_right);
     bounds.max = top_left.max(bottom_right);
+}
+
+fn count_active_population(
+    free: Query<(), (With<crate::agent::Agent>, Without<crate::pens::Banked>)>,
+    mut pop: ResMut<ActivePopulation>,
+) {
+    pop.0 = free.iter().count();
 }
 
 fn score_bankings(mut banked_events: MessageReader<AgentsBanked>, mut score: ResMut<Score>) {
