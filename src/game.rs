@@ -2,6 +2,7 @@ use bevy::prelude::*;
 
 use crate::AppSet;
 use crate::agent::AgentKind;
+use crate::roller::{roll_next_round, RollerTuning, RoundPlan, RunSeed, SeenInteractions};
 
 pub struct GamePlugin;
 
@@ -47,15 +48,22 @@ pub struct RoundDifficulty {
 }
 
 pub fn difficulty_for_round(round: u32) -> RoundDifficulty {
-    // Soft curve for playtesting higher rounds — population stays high, goals stay low.
+    difficulty_for_round_scaled(round, 1.0, 0.2)
+}
+
+pub fn difficulty_for_plan(round: u32, plan: &RoundPlan) -> RoundDifficulty {
+    difficulty_for_round_scaled(round, plan.pop_mult, plan.intensity)
+}
+
+fn difficulty_for_round_scaled(round: u32, pop_mult: f32, intensity: f32) -> RoundDifficulty {
     let t = (round.saturating_sub(1) as f32) / (MAX_ROUNDS - 1) as f32;
-    let target = (120.0 + t * 280.0).round() as usize; // 120 → 400
-    let threshold = (8.0 + t * 16.0).round(); // 8 → 24
+    let target = ((120.0 + t * 280.0) * pop_mult).round() as usize;
+    let threshold = (8.0 + intensity * 20.0).round().max(6.0);
     RoundDifficulty {
-        target_population: target,
-        max_spawn_rate: 18.0 + t * 30.0, // 18 → 48 / sec
+        target_population: target.max(40),
+        max_spawn_rate: (18.0 + intensity * 30.0) * pop_mult.max(1.0),
         threshold_goal: threshold,
-        dwell_goal: (threshold * 1.4).ceil(), // ~11 → 34
+        dwell_goal: (threshold * 1.4).ceil(),
         duration_secs: (90.0 - round as f32 * 1.5).max(70.0),
     }
 }
@@ -87,14 +95,7 @@ impl Plugin for GamePlugin {
             Update,
             restart_input.run_if(in_state(GameState::Won).or_else(in_state(GameState::GameOver))),
         );
-        app.add_systems(
-            OnEnter(GameState::Playing),
-            |mut start: MessageWriter<StartRound>, round: Res<Round>| {
-                start.write(StartRound {
-                    round: round.current,
-                });
-            },
-        );
+        // StartRound is emitted by RollerPlugin::roll_on_enter_playing
         app.add_systems(
             Update,
             (
@@ -143,10 +144,17 @@ fn start_game_input(
     mut round: ResMut<Round>,
     mut score: ResMut<Score>,
     mut timer: ResMut<RoundTimer>,
+    mut seed: ResMut<RunSeed>,
+    mut seen: ResMut<SeenInteractions>,
 ) {
     if keys.just_pressed(KeyCode::Space) {
         *round = Round::default();
         score.0 = 0;
+        seed.0 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0xBEEF);
+        seen.0.clear();
         timer.reset(difficulty_for_round(1).duration_secs);
         next_state.set(GameState::Playing);
     }
@@ -212,6 +220,10 @@ fn handle_round_cleared(
     mut timer: ResMut<RoundTimer>,
     mut start_round: MessageWriter<StartRound>,
     mut next_state: ResMut<NextState<GameState>>,
+    mut plan: ResMut<RoundPlan>,
+    seed: Res<RunSeed>,
+    mut seen: ResMut<SeenInteractions>,
+    tuning: Res<RollerTuning>,
 ) {
     if cleared.read().next().is_none() {
         return;
@@ -223,6 +235,8 @@ fn handle_round_cleared(
     }
 
     round.current += 1;
+    *plan = roll_next_round(round.current, seed.0, &mut seen, &tuning);
+    info!("Rolled round {} (seed {})", round.current, seed.0);
     let diff = difficulty_for_round(round.current);
     timer.reset(diff.duration_secs);
     start_round.write(StartRound {

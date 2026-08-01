@@ -7,8 +7,9 @@ use crate::{
     agent::{Agent, AgentAssets, AgentKind, Flee, PreSteerVelocity, Velocity},
     game::{
         AgentsBanked, GameState, RoundCleared, RoundDifficulty, StartRound, WorldBounds,
-        difficulty_for_round,
+        difficulty_for_plan,
     },
+    roller::{FrictionKind, RolledPen, RollerTuning, RoundPlan},
 };
 
 pub struct PenPlugin;
@@ -50,100 +51,25 @@ pub struct Banked {
     orbit_radius: f32,
 }
 
-/// Per-round pen recipe — spawned from data, not hardcoded pairs.
-#[derive(Clone, Copy)]
-enum PenSpec {
-    Threshold {
-        half_size: f32,
-        slot: usize,
-    },
-    Dwell {
-        radius: f32,
-        time_required: f32,
-        accepts: Option<AgentKind>,
-        slot: usize,
-    },
+#[derive(Component)]
+struct MovingPen {
+    velocity: Vec2,
 }
 
-fn layout_for_round(round: u32) -> Vec<PenSpec> {
-    match round {
-        1..=2 => vec![
-            PenSpec::Threshold {
-                half_size: 90.0,
-                slot: 0,
-            },
-            PenSpec::Dwell {
-                radius: 100.0,
-                time_required: 0.6,
-                accepts: None,
-                slot: 1,
-            },
-        ],
-        3..=4 => vec![
-            PenSpec::Threshold {
-                half_size: 90.0,
-                slot: 0,
-            },
-            PenSpec::Dwell {
-                radius: 100.0,
-                time_required: 0.6,
-                accepts: Some(AgentKind::Skittish),
-                slot: 1,
-            },
-        ],
-        5..=7 => vec![
-            PenSpec::Threshold {
-                half_size: 85.0,
-                slot: 0,
-            },
-            PenSpec::Dwell {
-                radius: 95.0,
-                time_required: 0.55,
-                accepts: Some(AgentKind::Flock),
-                slot: 1,
-            },
-            PenSpec::Dwell {
-                radius: 95.0,
-                time_required: 0.55,
-                accepts: Some(AgentKind::Skittish),
-                slot: 2,
-            },
-        ],
-        8..=9 => vec![
-            PenSpec::Threshold {
-                half_size: 80.0,
-                slot: 0,
-            },
-            PenSpec::Dwell {
-                radius: 90.0,
-                time_required: 0.5,
-                accepts: Some(AgentKind::Contagious),
-                slot: 1,
-            },
-            PenSpec::Dwell {
-                radius: 90.0,
-                time_required: 0.5,
-                accepts: Some(AgentKind::Flock),
-                slot: 2,
-            },
-        ],
-        _ => vec![
-            PenSpec::Threshold {
-                half_size: 80.0,
-                slot: 0,
-            },
-            PenSpec::Threshold {
-                half_size: 80.0,
-                slot: 1,
-            },
-            PenSpec::Dwell {
-                radius: 90.0,
-                time_required: 0.5,
-                accepts: Some(AgentKind::Contagious),
-                slot: 2,
-            },
-        ],
-    }
+#[derive(Component)]
+struct ShrinkingPen {
+    initial_size: f32,
+}
+
+#[derive(Component)]
+struct Pillar {
+    radius: f32,
+}
+
+#[derive(Component)]
+struct Drain {
+    radius: f32,
+    accum: f32,
 }
 
 impl Plugin for PenPlugin {
@@ -153,7 +79,12 @@ impl Plugin for PenPlugin {
         app.add_systems(
             Update,
             (
+                move_pens,
+                shrink_pens,
                 draw_pens,
+                draw_frictions,
+                pillar_push,
+                drain_agents,
                 threshold_bank,
                 update_banking_timers,
                 dwell_bank,
@@ -185,33 +116,63 @@ fn setup_round_pens(
     mut commands: Commands,
     mut start_events: MessageReader<StartRound>,
     bounds: Res<WorldBounds>,
+    plan: Res<RoundPlan>,
+    tuning: Res<RollerTuning>,
     pens: Query<Entity, With<Pen>>,
+    pillars: Query<Entity, With<Pillar>>,
+    drains: Query<Entity, With<Drain>>,
 ) {
     for event in start_events.read() {
         for entity in &pens {
             commands.entity(entity).despawn();
         }
+        for entity in &pillars {
+            commands.entity(entity).despawn();
+        }
+        for entity in &drains {
+            commands.entity(entity).despawn();
+        }
 
-        let diff = difficulty_for_round(event.round);
-        let layout = layout_for_round(event.round);
-        let positions = slot_positions(layout.len().max(1), &bounds);
+        // Plan is rolled before StartRound; trust matching round.
+        let diff = difficulty_for_plan(event.round, &plan);
+        let max_slot = plan
+            .pens
+            .iter()
+            .map(|p| match p {
+                RolledPen::Threshold { slot, .. } | RolledPen::Dwell { slot, .. } => *slot,
+            })
+            .chain(plan.frictions.iter().map(|f| match f {
+                FrictionKind::Pillar { slot } | FrictionKind::Drain { slot } => *slot,
+            }))
+            .max()
+            .unwrap_or(0);
+        let positions = slot_positions(max_slot + 1, &bounds);
 
-        for spec in layout {
-            spawn_pen_from_spec(&mut commands, spec, &positions, &diff);
+        for spec in &plan.pens {
+            spawn_pen_from_plan(&mut commands, spec, &positions, &diff, &tuning);
+        }
+        for friction in &plan.frictions {
+            spawn_friction(&mut commands, friction, &positions, &tuning);
         }
     }
 }
 
-fn spawn_pen_from_spec(
+fn spawn_pen_from_plan(
     commands: &mut Commands,
-    spec: PenSpec,
+    spec: &RolledPen,
     positions: &[Vec2],
     diff: &RoundDifficulty,
+    tuning: &RollerTuning,
 ) {
-    match spec {
-        PenSpec::Threshold { half_size, slot } => {
+    match *spec {
+        RolledPen::Threshold {
+            half_size,
+            slot,
+            moving,
+            shrinking,
+        } => {
             let pos = positions[slot.min(positions.len() - 1)];
-            commands.spawn((
+            let mut e = commands.spawn((
                 Pen {
                     progress: 0.0,
                     goal: diff.threshold_goal,
@@ -221,15 +182,27 @@ fn spawn_pen_from_spec(
                 ThresholdPen { half_size },
                 Transform::from_translation(pos.extend(0.0)),
             ));
+            if moving {
+                e.insert(MovingPen {
+                    velocity: Vec2::new(tuning.moving_pen_speed, tuning.moving_pen_speed * 0.6),
+                });
+            }
+            if shrinking {
+                e.insert(ShrinkingPen {
+                    initial_size: half_size,
+                });
+            }
         }
-        PenSpec::Dwell {
+        RolledPen::Dwell {
             radius,
             time_required,
             accepts,
             slot,
+            moving,
+            shrinking,
         } => {
             let pos = positions[slot.min(positions.len() - 1)];
-            let entity = commands
+            let id = commands
                 .spawn((
                     Pen {
                         progress: 0.0,
@@ -246,8 +219,49 @@ fn spawn_pen_from_spec(
                 ))
                 .id();
             if let Some(kind) = accepts {
-                commands.entity(entity).insert(AcceptsOnly(kind));
+                commands.entity(id).insert(AcceptsOnly(kind));
             }
+            if moving {
+                commands.entity(id).insert(MovingPen {
+                    velocity: Vec2::new(-tuning.moving_pen_speed * 0.8, tuning.moving_pen_speed),
+                });
+            }
+            if shrinking {
+                commands.entity(id).insert(ShrinkingPen {
+                    initial_size: radius,
+                });
+            }
+        }
+    }
+}
+
+fn spawn_friction(
+    commands: &mut Commands,
+    friction: &FrictionKind,
+    positions: &[Vec2],
+    tuning: &RollerTuning,
+) {
+    match *friction {
+        FrictionKind::Pillar { slot } => {
+            let idx = slot.min(positions.len().saturating_sub(1));
+            let pos = positions[idx];
+            commands.spawn((
+                Pillar {
+                    radius: tuning.pillar_radius,
+                },
+                Transform::from_translation(pos.extend(0.0)),
+            ));
+        }
+        FrictionKind::Drain { slot } => {
+            let idx = slot.min(positions.len().saturating_sub(1));
+            let pos = positions[idx];
+            commands.spawn((
+                Drain {
+                    radius: tuning.drain_radius,
+                    accum: 0.0,
+                },
+                Transform::from_translation(pos.extend(0.0)),
+            ));
         }
     }
 }
@@ -290,12 +304,146 @@ fn cleanup_pens(
     mut commands: Commands,
     pens: Query<Entity, With<Pen>>,
     agents: Query<Entity, With<Agent>>,
+    pillars: Query<Entity, With<Pillar>>,
+    drains: Query<Entity, With<Drain>>,
 ) {
     for entity in &pens {
         commands.entity(entity).despawn();
     }
     for entity in &agents {
         commands.entity(entity).despawn();
+    }
+    for entity in &pillars {
+        commands.entity(entity).despawn();
+    }
+    for entity in &drains {
+        commands.entity(entity).despawn();
+    }
+}
+
+fn move_pens(
+    time: Res<Time>,
+    bounds: Res<WorldBounds>,
+    mut pens: Query<(&mut Transform, &mut MovingPen, &Pen)>,
+) {
+    let dt = time.delta_secs();
+    let margin = 160.0;
+    let (min, max) = playable_area(&bounds, margin);
+
+    for (mut transform, mut moving, pen) in &mut pens {
+        transform.translation += moving.velocity.extend(0.0) * dt;
+        let pos = transform.translation.truncate();
+        let r = pen.bound_radius;
+
+        if pos.x - r < min.x {
+            transform.translation.x = min.x + r;
+            moving.velocity.x = moving.velocity.x.abs();
+        } else if pos.x + r > max.x {
+            transform.translation.x = max.x - r;
+            moving.velocity.x = -moving.velocity.x.abs();
+        }
+        if pos.y - r < min.y {
+            transform.translation.y = min.y + r;
+            moving.velocity.y = moving.velocity.y.abs();
+        } else if pos.y + r > max.y {
+            transform.translation.y = max.y - r;
+            moving.velocity.y = -moving.velocity.y.abs();
+        }
+    }
+}
+
+fn shrink_pens(
+    time: Res<Time>,
+    tuning: Res<RollerTuning>,
+    mut thresholds: Query<(&ShrinkingPen, &mut ThresholdPen, &mut Pen), Without<DwellPen>>,
+    mut dwells: Query<(&ShrinkingPen, &mut DwellPen, &mut Pen), Without<ThresholdPen>>,
+) {
+    let dt = time.delta_secs();
+    let rate = tuning.shrink_rate;
+    let floor = tuning.shrink_floor_frac;
+
+    for (shrinking, mut threshold, mut pen) in &mut thresholds {
+        let floor_size = shrinking.initial_size * floor;
+        threshold.half_size = (threshold.half_size - shrinking.initial_size * rate * dt).max(floor_size);
+        pen.bound_radius = threshold.half_size * 1.15;
+    }
+    for (shrinking, mut dwell, mut pen) in &mut dwells {
+        let floor_size = shrinking.initial_size * floor;
+        dwell.radius = (dwell.radius - shrinking.initial_size * rate * dt).max(floor_size);
+        pen.bound_radius = dwell.radius;
+    }
+}
+
+fn draw_frictions(
+    mut gizmos: Gizmos,
+    pillars: Query<(&Transform, &Pillar)>,
+    drains: Query<(&Transform, &Drain)>,
+) {
+    for (tf, pillar) in &pillars {
+        gizmos.circle_2d(
+            tf.translation.truncate(),
+            pillar.radius,
+            Color::srgb(0.5, 0.5, 0.55),
+        );
+    }
+    for (tf, drain) in &drains {
+        gizmos.circle_2d(
+            tf.translation.truncate(),
+            drain.radius,
+            Color::srgba(0.8, 0.2, 0.2, 0.7),
+        );
+    }
+}
+
+fn pillar_push(
+    time: Res<Time>,
+    tuning: Res<RollerTuning>,
+    pillars: Query<(&Transform, &Pillar)>,
+    mut agents: Query<(&Transform, &mut Velocity), (With<Agent>, Without<Banked>)>,
+) {
+    let dt = time.delta_secs();
+    for (agent_tf, mut velocity) in &mut agents {
+        let pos = agent_tf.translation.truncate();
+        for (pillar_tf, pillar) in &pillars {
+            let center = pillar_tf.translation.truncate();
+            let delta = pos - center;
+            let dist = delta.length();
+            if dist < pillar.radius && dist > 0.0 {
+                let push = delta.normalize() * tuning.pillar_push * (1.0 - dist / pillar.radius);
+                velocity.0 += push * dt;
+            }
+        }
+    }
+}
+
+fn drain_agents(
+    mut commands: Commands,
+    time: Res<Time>,
+    tuning: Res<RollerTuning>,
+    mut drains: Query<(&Transform, &mut Drain)>,
+    agents: Query<(Entity, &Transform), (With<Agent>, Without<Banked>)>,
+) {
+    let dt = time.delta_secs();
+    for (drain_tf, mut drain) in &mut drains {
+        let center = drain_tf.translation.truncate();
+        drain.radius = tuning.drain_radius;
+        let inside: Vec<Entity> = agents
+            .iter()
+            .filter(|(_, t)| t.translation.truncate().distance(center) < drain.radius)
+            .map(|(e, _)| e)
+            .collect();
+        if inside.is_empty() {
+            continue;
+        }
+        drain.accum += tuning.drain_rate * dt;
+        let kill = drain.accum.floor() as usize;
+        if kill == 0 {
+            continue;
+        }
+        drain.accum -= kill as f32;
+        for entity in inside.into_iter().take(kill) {
+            commands.entity(entity).despawn();
+        }
     }
 }
 

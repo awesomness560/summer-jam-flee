@@ -7,25 +7,19 @@ use crate::{
         Agent, AgentAssets, AgentKind, Damping, Flee, MaxSpeed, PreSteerVelocity, Velocity,
         WallWeight, Wander, random_wander_angle,
     },
-    game::{ActivePopulation, GameState, StartRound, WorldBounds, difficulty_for_round},
+    game::{
+        ActivePopulation, GameState, StartRound, WorldBounds, difficulty_for_plan,
+    },
+    roller::{ArcRelease, RolledDoor, RoundPlan, WallSide},
     AppSet,
 };
 
 pub struct SpawnerPlugin;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WallSide {
-    Top,
-    Bottom,
-    Left,
-    Right,
-}
-
 /// One-way doorway in a wall. Color = the type it emits (telegraph).
 #[derive(Component)]
 struct Door {
     side: WallSide,
-    /// 0..1 position along the wall.
     along: f32,
     half_width: f32,
     kind: AgentKind,
@@ -36,7 +30,6 @@ struct PopulationSpawner {
     active: bool,
     round: u32,
     spawn_cooldown: Timer,
-    /// Accrues spawn budget from max_spawn_rate * dt.
     spawn_credit: f32,
 }
 
@@ -77,6 +70,7 @@ fn begin_round_spawn(
     doors: Query<Entity, With<Door>>,
     bounds: Res<WorldBounds>,
     agent_assets: Res<AgentAssets>,
+    plan: Res<RoundPlan>,
 ) {
     for event in start_events.read() {
         for entity in &agents {
@@ -86,13 +80,12 @@ fn begin_round_spawn(
             commands.entity(entity).despawn();
         }
 
-        let diff = difficulty_for_round(event.round);
-        let specs = door_specs(event.round);
-        spawn_doors(&mut commands, &specs);
+        let diff = difficulty_for_plan(event.round, &plan);
+        spawn_doors_from_plan(&mut commands, &plan.doors);
 
-        // Seed a large initial wave so the room fills fast.
         let seed = (diff.target_population * 2 / 3).max(40);
-        spawn_seed(&mut commands, &agent_assets, &bounds, seed, &specs);
+        // FlockBoss: bias seed toward flock doors.
+        spawn_seed(&mut commands, &agent_assets, &bounds, seed, &plan);
 
         *spawner = PopulationSpawner {
             active: true,
@@ -103,39 +96,13 @@ fn begin_round_spawn(
     }
 }
 
-fn door_specs(round: u32) -> Vec<(WallSide, f32, f32, AgentKind)> {
-    let mut doors = vec![
-        (WallSide::Left, 0.35, 40.0, AgentKind::Basic),
-        (WallSide::Right, 0.65, 40.0, AgentKind::Basic),
-    ];
-
-    if round >= 3 {
-        doors.push((WallSide::Top, 0.4, 35.0, AgentKind::Skittish));
-    }
-    if round >= 5 {
-        doors.push((WallSide::Bottom, 0.3, 40.0, AgentKind::Flock));
-    }
-    if round >= 6 {
-        doors.push((WallSide::Bottom, 0.7, 35.0, AgentKind::Anchor));
-    }
-    if round >= 8 {
-        doors.push((WallSide::Left, 0.7, 35.0, AgentKind::Contagious));
-    }
-    if round >= 10 {
-        doors.push((WallSide::Top, 0.75, 30.0, AgentKind::Contagious));
-        doors[1].3 = AgentKind::Flock;
-    }
-
-    doors
-}
-
-fn spawn_doors(commands: &mut Commands, specs: &[(WallSide, f32, f32, AgentKind)]) {
-    for &(side, along, half_width, kind) in specs {
+fn spawn_doors_from_plan(commands: &mut Commands, specs: &[RolledDoor]) {
+    for d in specs {
         commands.spawn(Door {
-            side,
-            along,
-            half_width,
-            kind,
+            side: d.side,
+            along: d.along,
+            half_width: d.half_width,
+            kind: d.kind,
         });
     }
 }
@@ -154,12 +121,13 @@ fn tick_population_spawner(
     bounds: Res<WorldBounds>,
     agent_assets: Res<AgentAssets>,
     doors: Query<&Door>,
+    plan: Res<RoundPlan>,
 ) {
     if !spawner.active {
         return;
     }
 
-    let diff = difficulty_for_round(spawner.round);
+    let diff = difficulty_for_plan(spawner.round, &plan);
     let dt = time.delta_secs().min(0.05);
 
     spawner.spawn_credit += diff.max_spawn_rate * dt;
@@ -180,7 +148,12 @@ fn tick_population_spawner(
     }
 
     let deficit = diff.target_population - pop.0;
-    let count = can_spawn.min(deficit).min(12);
+    let burst = if matches!(plan.arc, Some(ArcRelease::MegaSwarm)) {
+        18
+    } else {
+        12
+    };
+    let count = can_spawn.min(deficit).min(burst);
 
     let door_list: Vec<&Door> = doors.iter().collect();
     if door_list.is_empty() || count == 0 {
@@ -189,10 +162,28 @@ fn tick_population_spawner(
 
     let mut rng = rand::rng();
     for _ in 0..count {
-        let door = door_list[rng.random_range(0..door_list.len())];
+        let door = pick_door(&door_list, &plan, &mut rng);
         spawn_agent_at_door(&mut commands, &agent_assets, &bounds, door, &mut rng);
     }
     spawner.spawn_credit -= count as f32;
+}
+
+fn pick_door<'a>(
+    doors: &[&'a Door],
+    plan: &RoundPlan,
+    rng: &mut impl RngExt,
+) -> &'a Door {
+    if matches!(plan.arc, Some(ArcRelease::FlockBoss)) {
+        let flock: Vec<_> = doors
+            .iter()
+            .copied()
+            .filter(|d| d.kind == AgentKind::Flock)
+            .collect();
+        if !flock.is_empty() && rng.random_range(0..100) < 70 {
+            return flock[rng.random_range(0..flock.len())];
+        }
+    }
+    doors[rng.random_range(0..doors.len())]
 }
 
 fn spawn_seed(
@@ -200,19 +191,28 @@ fn spawn_seed(
     assets: &AgentAssets,
     bounds: &WorldBounds,
     count: usize,
-    specs: &[(WallSide, f32, f32, AgentKind)],
+    plan: &RoundPlan,
 ) {
-    if specs.is_empty() {
+    if plan.doors.is_empty() {
         return;
     }
     let mut rng = rand::rng();
     for _ in 0..count {
-        let (side, along, half_width, kind) = specs[rng.random_range(0..specs.len())];
+        let d = if matches!(plan.arc, Some(ArcRelease::FlockBoss))
+            && rng.random_range(0..100) < 60
+        {
+            plan.doors
+                .iter()
+                .find(|x| x.kind == AgentKind::Flock)
+                .unwrap_or(&plan.doors[rng.random_range(0..plan.doors.len())])
+        } else {
+            &plan.doors[rng.random_range(0..plan.doors.len())]
+        };
         let door = Door {
-            side,
-            along,
-            half_width,
-            kind,
+            side: d.side,
+            along: d.along,
+            half_width: d.half_width,
+            kind: d.kind,
         };
         spawn_agent_at_door(commands, assets, bounds, &door, &mut rng);
     }

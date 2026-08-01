@@ -5,6 +5,7 @@ mod agent;
 mod cursor;
 mod game;
 mod pens;
+mod roller;
 mod spawner;
 mod ui;
 
@@ -12,6 +13,7 @@ use agent::AgentPlugin;
 use cursor::CursorPlugin;
 use game::GamePlugin;
 use pens::PenPlugin;
+use roller::RollerPlugin;
 use spawner::SpawnerPlugin;
 use ui::UiPlugin;
 
@@ -45,6 +47,7 @@ fn main() {
             CursorPlugin,
             AgentPlugin,
             GamePlugin,
+            RollerPlugin,
             PenPlugin,
             SpawnerPlugin,
             UiPlugin,
